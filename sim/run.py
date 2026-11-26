@@ -122,7 +122,26 @@ def t_video():
     return ok
 
 
-TESTS = {"model": t_model, "tmds": t_tmds, "video": t_video}
+# ----------------------------------------------------------------------------- phase 4
+RASTER_FRAMES = [("basic", 2), ("random", 2), ("grid", 2), ("ties", 2), ("cube", 4), ("overflow", 2)]
+
+
+def t_raster():
+    d = tools.mkdir("raster")
+    lines = []
+    for name, nfr in RASTER_FRAMES:
+        make_scene(name)
+        for k in range(nfr):
+            copy_into(d, os.path.join(SCENES, f"{name}_{k}.rec.hex"), f"{name}_{k}.rec.hex")
+            copy_into(d, os.path.join(SCENES, f"{name}_{k}.565.hex"), f"{name}_{k}.565.hex")
+            lines.append(f"{name}_{k}.rec.hex {name}_{k}.565.hex")
+    with open(os.path.join(d, "frames.txt"), "w") as f:
+        f.write("\n".join(lines) + "\n")
+    ok, _ = iverilog("raster", "tb_raster", RTL_COMMON + [rel("rtl", "gpu", "tsr_raster.v")] + tb("tb_raster.v"))
+    return ok
+
+
+TESTS = {"model": t_model, "tmds": t_tmds, "video": t_video, "raster": t_raster}
 
 
 def main(argv):
