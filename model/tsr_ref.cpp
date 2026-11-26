@@ -225,6 +225,10 @@ static void random_setup_input(Rng& r, Vertex v[3], uint32_t& flags, uint32_t& s
     }
     if (r.chance(5)) v[2] = v[1];                                    // degenerate
     if (r.chance(5)) { v[2].x = 2 * v[1].x - v[0].x; v[2].y = 2 * v[1].y - v[0].y; }  // collinear-ish
+    for (int k = 0; k < 3; k++) {  // vertices travel as s11.4 in 16 bits
+        v[k].x = std::clamp(v[k].x, -32768, 32767);
+        v[k].y = std::clamp(v[k].y, -32768, 32767);
+    }
     flags = r.next() & 0xFF;
     scx = TSR_SCISSOR(0, 319);
     scy = TSR_SCISSOR(0, 239);

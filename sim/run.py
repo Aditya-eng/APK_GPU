@@ -141,7 +141,19 @@ def t_raster():
     return ok
 
 
-TESTS = {"model": t_model, "tmds": t_tmds, "video": t_video, "raster": t_raster}
+SETUP_VECTORS = 4000
+
+
+def t_setup():
+    d = tools.mkdir("setup")
+    tools.run([REF, "setupvec", "2026", str(SETUP_VECTORS), os.path.join(d, "setup_in.hex"),
+               os.path.join(d, "setup_exp.hex")])
+    ok, _ = iverilog("setup", "tb_setup", [rel("rtl", "gpu", "tsr_divider.v"), rel("rtl", "gpu", "tsr_setup.v")]
+                     + tb("tb_setup.v"), defines={"NVEC": str(SETUP_VECTORS)})
+    return ok
+
+
+TESTS = {"model": t_model, "tmds": t_tmds, "video": t_video, "raster": t_raster, "setup": t_setup}
 
 
 def main(argv):
