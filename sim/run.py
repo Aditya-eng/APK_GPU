@@ -67,7 +67,10 @@ RTL_GPU = [rel("rtl", "gpu", f) for f in ("tsr_divider.v", "tsr_setup.v", "tsr_r
                                           "tsr_cmdproc.v", "tsr_gpu.v")]
 
 
-def iverilog(name, top, sources, defines=None, plusargs=None, timeout=1800):
+LAST_OUT = ""
+
+
+def iverilog(name, top, sources, defines=None, plusargs=None, timeout=3600):
     d = tools.mkdir(name)
     vvp = os.path.join(d, top + ".vvp")
     cmd = [tools.IVERILOG, "-g2012", "-Wall", "-Wno-timescale", "-o", vvp, "-s", top,
@@ -79,6 +82,8 @@ def iverilog(name, top, sources, defines=None, plusargs=None, timeout=1800):
     r = tools.run([tools.VVP, "-n", vvp] + [f"+{p}" for p in (plusargs or [])], cwd=d,
                   check=False, timeout=timeout)
     out = r.stdout.strip()
+    global LAST_OUT
+    LAST_OUT = out
     lines = out.splitlines()
     for ln in lines[-12:]:
         print("    | " + ln)
@@ -153,7 +158,69 @@ def t_setup():
     return ok
 
 
-TESTS = {"model": t_model, "tmds": t_tmds, "video": t_video, "raster": t_raster, "setup": t_setup}
+# ----------------------------------------------------------------------------- phase 3a
+def gpu_stream(d, scenes):
+    """Concatenate scene command streams, render them with the model, stage files in d."""
+    words = []
+    for name in scenes:
+        hexf, _ = make_scene(name)
+        words += [ln.strip() for ln in open(hexf) if ln.strip()]
+    with open(os.path.join(d, "cmds.hex"), "w") as f:
+        f.write("\n".join(words) + "\n")
+    out = tools.run([REF, "render", os.path.join(d, "cmds.hex"), os.path.join(d, "exp")], quiet=True).stdout
+    nexp = int(out.split("frames=")[1].split()[0])
+    fence = int(out.split("fence=")[1].split()[0], 16)
+    return len(words), nexp, fence
+
+
+def run_gpu(name, same_clk):
+    d = tools.mkdir(name)
+    nwords, nexp, fence = gpu_stream(d, ["basic", "cube"])
+    defines = {"NWORDS": str(nwords), "NEXP": str(nexp), "EXP_FENCE": str(fence)}
+    if same_clk:
+        defines["SAME_CLK"] = "1"
+    ok, d = iverilog(name, "tb_gpu", RTL_COMMON + RTL_VIDEO + RTL_GPU + tb("tb_dvi_capture.v", "tb_gpu.v"),
+                     defines=defines)
+    to_png(d, "frame_a.txt", "frame_a.png")
+    to_png(d, "frame_last.txt", "frame_last.png")
+    return ok
+
+
+def t_gpu():
+    return run_gpu("gpu", same_clk=False)
+
+
+def t_gpu_sameclk():
+    return run_gpu("gpu_sameclk", same_clk=True)
+
+
+# ----------------------------------------------------------------------------- phase 3b
+import mkfw  # noqa: E402
+
+RTL_CPU = [rel("rtl", "cpu", "tsr_rv32_muldiv.v"), rel("rtl", "cpu", "tsr_rv32.v")]
+
+
+def t_cpu():
+    d = tools.mkdir("cpu")
+    mkfw.build(d, "fw", [rel("sw", "tests", "cputest.c")])
+    host = os.path.join(d, "cputest_host" + tools.EXE)
+    tools.run([tools.CC, "-O2", "-std=c99", "-o", host, rel("sw", "tests", "cputest.c")])
+    host_out = tools.run([host], quiet=True, check=False).stdout
+
+    def results(text):  # the per-section line and the final checksum line
+        lines = [ln.strip().lstrip("| ").strip() for ln in text.splitlines()]
+        return [ln for ln in lines if ln.startswith("alu=") or ln.startswith("CHK")]
+
+    expect = results(host_out)
+    ok, d = iverilog("cpu", "tb_cpu", RTL_CPU + tb("tb_cpu.v"))
+    got = results(LAST_OUT)
+    print(f"    host: {' | '.join(expect)}")
+    print(f"    rtl:  {' | '.join(got)}")
+    return ok and len(expect) == 2 and got == expect
+
+
+TESTS = {"model": t_model, "tmds": t_tmds, "video": t_video, "raster": t_raster, "setup": t_setup,
+         "gpu": t_gpu, "gpu_sameclk": t_gpu_sameclk, "cpu": t_cpu}
 
 
 def main(argv):
