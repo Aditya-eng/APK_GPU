@@ -1,0 +1,229 @@
+; Tessera SPU microcode: triangle setup, bit-exact with model/tsr_model.h setup()
+; (docs/architecture.md section 4). Assemble with scripts/spuasm.py.
+;
+; On entry the command processor has written:
+;   r0 xy0  r1 zc0  r2 xy1  r3 zc1  r4 xy2  r5 zc2   (vertex words of the TRI packet)
+;   r6 flags  r7 scissor x  r8 scissor y           (scissor highs clamped to the render target)
+; r31 reads as zero. Record words go to the triangle store with OUT.
+
+.reg xy0 0
+.reg zc0 1
+.reg xy1 2
+.reg zc1 3
+.reg xy2 4
+.reg zc2 5
+.reg flags 6
+.reg scx 7
+.reg scy 8
+.reg x0 9
+.reg y0 10
+.reg x1 11
+.reg y1 12
+.reg x2 13
+.reg y2 14
+.reg dx1 15
+.reg dy1 16
+.reg dx2 17
+.reg dy2 18
+.reg area 19
+.reg t0 20
+.reg t1 21
+.reg xmin 22
+.reg xmax 23
+.reg ymin 24
+.reg ymax 25
+.reg cx 26
+.reg cy 27
+.reg bx 28
+.reg by 29
+; attribute phase: these reuse registers that are dead by then
+.reg ox 9
+.reg oy 10
+.reg p0 11
+.reg p1 12
+.reg p2 13
+.reg dp1 14
+.reg dp2 20
+.reg nx 21
+.reg ny 22
+
+; Gouraud plane for one attribute: P00, gx, gy -> record words base, base+1, base+2
+.macro plane base
+    sub   dp1, p1, p0
+    sub   dp2, p2, p0
+    mset  dp1, dy2
+    msub  dp2, dy1
+    mova  nx                    ; nx = dp1*dy2 - dp2*dy1
+    mset  dp2, dx1
+    msub  dp1, dx2
+    mova  ny                    ; ny = dp2*dx1 - dp1*dx2
+    div   nx, area              ; Q = gx = (nx << 20) / area
+    out   {\base+1}, q
+    mset  q0, ox                ; t = gx*ox (mod 2^38, from 17/17/4-bit chunks)
+    madd  q1, ox, <<17
+    madd  q2, ox, <<34
+    div   ny, area              ; Q = gy
+    out   {\base+2}, q
+    madd  q0, oy                ; t += gy*oy
+    madd  q1, oy, <<17
+    madd  q2, oy, <<34
+    madd  p0, #8, <<17          ; + p0 << 20, so acc[37:4] = (p0 << 16) + (t >> 4)
+    out   \base, p00
+.endm
+
+; flat colour: P00 = p0 << 16, no gradient
+.macro flat base
+    mset  p0, #8, <<17
+    out   \base, p00
+    out   {\base+1}, zero
+    out   {\base+2}, zero
+.endm
+
+entry:
+    unpk  x0, xy0, xlo
+    unpk  y0, xy0, yhi
+    unpk  x1, xy1, xlo
+    unpk  y1, xy1, yhi
+    unpk  x2, xy2, xlo
+    unpk  y2, xy2, yhi
+    sub   dx1, x1, x0
+    sub   dy1, y1, y0
+    sub   dx2, x2, x0
+    sub   dy2, y2, y0
+    mset  dx1, dy2
+    msub  dx2, dy1
+    mova  area                  ; twice the signed area
+    brz   area, reject
+    brbc  flags, 0, cull1       ; CULL_POS: reject clockwise (area > 0)
+    brpos area, reject
+cull1:
+    brbc  flags, 1, cull2       ; CULL_NEG: reject counter-clockwise (area < 0)
+    brneg area, reject
+cull2:
+    brneg area, swap            ; canonical winding: area > 0
+bbox:
+    min   t0, x0, x1
+    min   t0, t0, x2
+    addi  t0, t0, 7
+    sra4  xmin, t0              ; ceil((min_x - 8) / 16)
+    max   t0, x0, x1
+    max   t0, t0, x2
+    addi  t0, t0, -8
+    sra4  xmax, t0              ; floor((max_x - 8) / 16)
+    min   t0, y0, y1
+    min   t0, t0, y2
+    addi  t0, t0, 7
+    sra4  ymin, t0
+    max   t0, y0, y1
+    max   t0, t0, y2
+    addi  t0, t0, -8
+    sra4  ymax, t0
+    unpk  t0, scx, lo12
+    max   xmin, xmin, t0
+    unpk  t0, scx, hi12
+    min   xmax, xmax, t0
+    unpk  t0, scy, lo12
+    max   ymin, ymin, t0
+    unpk  t0, scy, hi12
+    min   ymax, ymax, t0
+    sub   t0, xmax, xmin
+    brneg t0, reject            ; empty bbox
+    sub   t0, ymax, ymin
+    brneg t0, reject
+    out   0, hdr, ymin, ymax    ; {flags, ymax, ymin}
+    out   1, xr, xmin, xmax
+    sll4  cx, xmin
+    addi  cx, cx, 8             ; centre of the bbox origin pixel
+    sll4  cy, ymin
+    addi  cy, cy, 8
+
+; edge 0: v0 -> v1, E00 = (cy-y0)*Bx - (cx-x0)*By - bias
+    tlb   t1, dx1, dy1
+    sub   t0, cy, y0
+    mset  t0, dx1
+    sub   t0, cx, x0
+    msub  t0, dy1
+    msub  t1, #1
+    out   2, acc
+    out   5, bp, dx1, dy1
+; edge 1: v1 -> v2
+    sub   bx, dx2, dx1
+    sub   by, dy2, dy1
+    tlb   t1, bx, by
+    sub   t0, cy, y1
+    mset  t0, bx
+    sub   t0, cx, x1
+    msub  t0, by
+    msub  t1, #1
+    out   3, acc
+    out   6, bp, bx, by
+; edge 2: v2 -> v0
+    sub   bx, zero, dx2
+    sub   by, zero, dy2
+    tlb   t1, bx, by
+    sub   t0, cy, y2
+    mset  t0, bx
+    sub   t0, cx, x2
+    msub  t0, by
+    msub  t1, #1
+    out   4, acc
+    out   7, bp, bx, by
+
+; attribute planes, sampled relative to v0 (the provoking vertex)
+    sub   ox, cx, x0
+    sub   oy, cy, y0
+    unpk  p0, zc0, zhi          ; z: always interpolated
+    unpk  p1, zc1, zhi
+    unpk  p2, zc2, zhi
+    plane 8
+
+    unpk  p0, zc0, r8
+    brbc  flags, 5, flat_r
+    unpk  p1, zc1, r8
+    unpk  p2, zc2, r8
+    plane 11
+    jmp   green
+flat_r:
+    flat  11
+green:
+    unpk  p0, zc0, g8
+    brbc  flags, 5, flat_g
+    unpk  p1, zc1, g8
+    unpk  p2, zc2, g8
+    plane 14
+    jmp   blue
+flat_g:
+    flat  14
+blue:
+    unpk  p0, zc0, b8
+    brbc  flags, 5, flat_b
+    unpk  p1, zc1, b8
+    unpk  p2, zc2, b8
+    plane 17
+    accept
+flat_b:
+    flat  17
+    accept
+
+; v1 <-> v2 so the triangle is clockwise (area > 0); v0 stays the provoking vertex
+swap:
+    add   t0, x1, zero
+    add   x1, x2, zero
+    add   x2, t0, zero
+    add   t0, y1, zero
+    add   y1, y2, zero
+    add   y2, t0, zero
+    add   t0, zc1, zero
+    add   zc1, zc2, zero
+    add   zc2, t0, zero
+    add   t0, dx1, zero
+    add   dx1, dx2, zero
+    add   dx2, t0, zero
+    add   t0, dy1, zero
+    add   dy1, dy2, zero
+    add   dy2, t0, zero
+    sub   area, zero, area
+    jmp   bbox
+
+reject:
+    reject

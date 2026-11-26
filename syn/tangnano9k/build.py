@@ -10,6 +10,7 @@ Program the on-board flash (persistent):
     openFPGALoader -b tangnano9k -f build/tangnano9k/tessera.fs
 """
 import json
+import shutil
 import os
 import re
 import sys
@@ -22,7 +23,7 @@ import tools  # noqa: E402
 RTL = [
     "rtl/common/tsr_ram_sdp.v", "rtl/common/tsr_ram_dp.v", "rtl/common/tsr_sync.v",
     "rtl/video/tsr_video_timing.v", "rtl/video/tsr_tmds_enc.v", "rtl/video/tsr_scanout.v",
-    "rtl/gpu/tsr_divider.v", "rtl/gpu/tsr_setup.v", "rtl/gpu/tsr_store.v", "rtl/gpu/tsr_raster.v",
+    "rtl/gpu/tsr_divider.v", "rtl/gpu/tsr_spu.v", "rtl/gpu/tsr_store.v", "rtl/gpu/tsr_raster.v",
     "rtl/gpu/tsr_cmdproc.v", "rtl/gpu/tsr_gpu.v",
     "rtl/cpu/tsr_rv32_muldiv.v", "rtl/cpu/tsr_rv32.v",
     "rtl/soc/tsr_uart_tx.v", "rtl/soc/tsr_soc.v",
@@ -31,6 +32,38 @@ RTL = [
 CST = "rtl/platform/tangnano9k/tangnano9k.cst"
 FW = ["sw/fw/demo/main.c", "sw/fw/demo/cube_scene.c", "sw/common/tsr_ring.c"]
 DEVICE, FAMILY = "GW1NR-LV9QN88PC6/I5", "GW1N-9C"
+
+
+def pack(d):
+    """Run gowin_pack. Apicula 0.34.dev mis-indexes the input-register bypass fuses
+    of a MULT18X18 whose B input is unregistered (it emits IRBY_IREG0BL_0, the
+    fuse table has IRBY_IREG0BL_2 -- A uses +0/+1, B +2/+3, as its other DSP
+    paths do). Yosys never absorbs input registers into Gowin DSPs, so both of
+    Tessera's multipliers hit it. If the installed copy has the bug, pack with a
+    patched copy under build/ (the installed toolchain is left untouched)."""
+    site = os.path.join(tools.OSS, "lib", "python3.11", "site-packages", "apycula")
+    text = open(os.path.join(site, "gowin_pack.py"), encoding="utf-8").read()
+    buggy = [
+        ("f'IRBY_IREG{pair_idx}{r}H_{pair_idx * 4 + 1}'", "f'IRBY_IREG{pair_idx}{r}H_{pair_idx * 4 + 1 + (2 if r == \"B\" else 0)}'"),
+        ("f'IRNS_IREG{pair_idx}{r}H_{pair_idx * 4 + 1}'", "f'IRNS_IREG{pair_idx}{r}H_{pair_idx * 4 + 1 + (2 if r == \"B\" else 0)}'"),
+        ("f'IRBY_IREG{pair_idx}{r}L_{pair_idx * 4}'", "f'IRBY_IREG{pair_idx}{r}L_{pair_idx * 4 + (2 if r == \"B\" else 0)}'"),
+        ("f'IRNS_IREG{pair_idx}{r}L_{pair_idx * 4}'", "f'IRNS_IREG{pair_idx}{r}L_{pair_idx * 4 + (2 if r == \"B\" else 0)}'"),
+    ]
+    args = ["-d", FAMILY, "-o", "tessera.fs", "tessera_pnr.json"]
+    if not all(text.count(old) == 1 for old, _ in buggy):
+        tools.run([tools.GOWIN_PACK] + args, cwd=d)
+        return
+    dst = os.path.join(d, "apycula_patched", "apycula")
+    shutil.copytree(site, dst, dirs_exist_ok=True, ignore=shutil.ignore_patterns("__pycache__"))
+    for old, new in buggy:
+        text = text.replace(old, new)
+    with open(os.path.join(dst, "gowin_pack.py"), "w", encoding="utf-8", newline="\n") as f:
+        f.write(text)
+    print("    (using build/tangnano9k/apycula_patched: MULT18X18 B-input fuse index fix)")
+    py = os.path.join(tools.OSS, "lib", "python3" + tools.EXE)
+    code = ("import sys; sys.path.insert(0, 'apycula_patched'); from apycula.gowin_pack import main; "
+            "sys.argv = ['gowin_pack'] + sys.argv[1:]; sys.exit(main())")
+    tools.run([py, "-c", code] + args, cwd=d)
 
 
 def main(argv):
@@ -43,6 +76,9 @@ def main(argv):
 
     print("== firmware")
     mkfw.build(d, "fw", [os.path.join(root, f) for f in FW], stack_top="0x1800", arch="rv32i")
+
+    tools.run([sys.executable, os.path.join(root, "scripts", "spuasm.py"),
+               os.path.join(root, "rtl", "gpu", "spu_setup.spu"), os.path.join(d, "spu_setup.hex")])
 
     print("== yosys")
     with open(os.path.join(d, "synth.ys"), "w") as f:
@@ -64,14 +100,15 @@ def main(argv):
         raise SystemExit("nextpnr failed (see build/tangnano9k/nextpnr.log)")
 
     print("== gowin_pack")
-    tools.run([tools.GOWIN_PACK, "-d", FAMILY, "-o", "tessera.fs", "tessera_pnr.json"], cwd=d)
+    pack(d)
 
     # ---------------------------------------------------------------- summary
     rep = json.load(open(os.path.join(d, "report.json")))
     print("\nutilisation:")
     for k, v in sorted(rep.get("utilization", {}).items()):
         if v.get("used", 0):
-            print(f"  {k:12s} {v['used']:6d} / {v['available']:6d}  ({100.0 * v['used'] / v['available']:.0f}%)")
+            pct = f"({100.0 * v['used'] / v['available']:.0f}%)" if v.get("available") else ""
+            print(f"  {k:12s} {v['used']:6d} / {v['available']:6d}  {pct}")
     print("timing:")
     for k, v in rep.get("fmax", {}).items():
         print(f"  {k:40s} achieved {v['achieved']:7.2f} MHz  (constraint {v['constraint']:.2f} MHz)")

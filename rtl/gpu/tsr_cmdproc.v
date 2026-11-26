@@ -1,8 +1,10 @@
 // Command processor (architecture.md section 6).
 // Consumes 32-bit words from a ring in shared memory between RING_RPTR (owned
-// here) and RING_WPTR (written by the host), decodes packets, holds render
-// state, drives the setup engine, and blocks on END_FRAME until the GPU top
-// has swapped the finished frame to the front.
+// here) and RING_WPTR (written by the host) and decodes packets. Render state
+// and TRI vertex words are written straight into the SPU register file
+// (r0..r5 vertex words, r6 flags, r7/r8 scissor with the high bounds clamped to
+// the render target); the clear colour stays here. END_FRAME blocks until the
+// GPU top has swapped the finished frame to the front.
 `default_nettype none
 module tsr_cmdproc #(
     parameter RT_W = 320,
@@ -19,12 +21,11 @@ module tsr_cmdproc #(
     output wire [MAW-1:0] mem_raddr,
     output wire           mem_re,
     input  wire [31:0]    mem_rdata,
-    // setup engine
+    // SPU register writes and control
+    output reg            rf_we,
+    output reg  [4:0]     rf_waddr,
+    output reg  [31:0]    rf_wdata,
     output reg            su_start,
-    output reg  [31:0]    v0xy, v0zc, v1xy, v1zc, v2xy, v2zc,
-    output wire [7:0]     su_flags,
-    output wire [31:0]    su_scx,
-    output wire [31:0]    su_scy,
     input  wire           su_done,
     input  wire           su_accepted,
     output reg            tri_accepted,  // pulse: setup produced a record
@@ -35,16 +36,19 @@ module tsr_cmdproc #(
     output reg  [23:0]    fence,
     output wire           busy
 );
-    reg [7:0]  r_flags;
     reg [15:0] r_clear;
-    reg [27:0] r_scx, r_scy;
-    assign su_flags = r_flags;
-    assign su_scx = {4'd0, r_scx};
-    assign su_scy = {4'd0, r_scy};
     assign clear_color = r_clear;
 
-    localparam S_IDLE = 3'd0, S_READ = 3'd1, S_DATA = 3'd2, S_SETUP = 3'd3, S_FRAME = 3'd4;
+    // scissor word as stored for the SPU: {min(hi, limit), 4'b0, lo}
+    function [31:0] scissor(input [31:0] v, input [11:0] limit);
+        scissor = {4'd0, (v[27:16] > limit) ? limit : v[27:16], 4'd0, v[11:0]};
+    endfunction
+    localparam [11:0] XLIM = RT_W - 1, YLIM = RT_H - 1;
+
+    localparam S_IDLE = 3'd0, S_READ = 3'd1, S_DATA = 3'd2, S_SETUP = 3'd3, S_FRAME = 3'd4,
+               S_INIT = 3'd5;
     reg [2:0]  st;
+    reg [1:0]  init_i;
     reg [7:0]  op;
     reg [7:0]  reg_idx;
     reg [7:0]  remaining;  // payload words still to read
@@ -59,18 +63,28 @@ module tsr_cmdproc #(
         su_start <= 1'b0;
         tri_accepted <= 1'b0;
         end_frame <= 1'b0;
+        rf_we <= 1'b0;
         if (rst) begin
-            st <= S_IDLE;
+            st <= S_INIT;
+            init_i <= 2'd0;
             rptr <= {MAW{1'b0}};
-            r_flags <= 8'd0;
             r_clear <= 16'd0;
-            r_scx <= (RT_W - 1) << 16;
-            r_scy <= (RT_H - 1) << 16;
             fence <= 24'd0;
             remaining <= 8'd0;
             op <= 8'd0;
         end else begin
             case (st)
+                S_INIT: begin  // reset render state: flags 0, full-target scissor
+                    rf_we <= 1'b1;
+                    rf_waddr <= 5'd6 + init_i;
+                    case (init_i)
+                        2'd0: rf_wdata <= 32'd0;
+                        2'd1: rf_wdata <= {4'd0, XLIM, 16'd0};
+                        default: rf_wdata <= {4'd0, YLIM, 16'd0};
+                    endcase
+                    init_i <= init_i + 2'd1;
+                    if (init_i == 2'd2) st <= S_IDLE;
+                end
                 S_IDLE, S_READ: begin
                     // issue a read of the next word (header or payload)
                     if (have_word) begin
@@ -108,23 +122,18 @@ module tsr_cmdproc #(
                         remaining <= remaining - 8'd1;
                         if (op == 8'h01) begin
                             case (reg_idx)
-                                8'd0: r_flags <= mem_rdata[7:0];
+                                8'd0: begin rf_we <= 1'b1; rf_waddr <= 5'd6; rf_wdata <= {24'd0, mem_rdata[7:0]}; end
                                 8'd1: r_clear <= mem_rdata[15:0];
-                                8'd2: r_scx <= {mem_rdata[27:16], 4'd0, mem_rdata[11:0]};
-                                8'd3: r_scy <= {mem_rdata[27:16], 4'd0, mem_rdata[11:0]};
+                                8'd2: begin rf_we <= 1'b1; rf_waddr <= 5'd7; rf_wdata <= scissor(mem_rdata, XLIM); end
+                                8'd3: begin rf_we <= 1'b1; rf_waddr <= 5'd8; rf_wdata <= scissor(mem_rdata, YLIM); end
                                 default: ;
                             endcase
                             reg_idx <= reg_idx + 8'd1;
                             st <= (remaining == 8'd1) ? S_IDLE : S_READ;
-                        end else begin  // TRI vertex words
-                            case (vi)
-                                3'd0: v0xy <= mem_rdata;
-                                3'd1: v0zc <= mem_rdata;
-                                3'd2: v1xy <= mem_rdata;
-                                3'd3: v1zc <= mem_rdata;
-                                3'd4: v2xy <= mem_rdata;
-                                default: v2zc <= mem_rdata;
-                            endcase
+                        end else begin  // TRI vertex words -> SPU r0..r5
+                            rf_we <= 1'b1;
+                            rf_waddr <= {2'd0, vi};
+                            rf_wdata <= mem_rdata;
                             vi <= vi + 3'd1;
                             if (remaining == 8'd1) begin
                                 su_start <= 1'b1;

@@ -1,4 +1,4 @@
-// Tessera GPU top: MMIO registers, command processor, setup engine, double-
+// Tessera GPU top: MMIO registers, command processor, SPU (microcoded setup), double-
 // buffered triangle store, strip rasterizer, colour strip buffers, scanout and
 // TMDS encoders. Two clocks: clk_core (everything up to the strip buffers) and
 // clk_pix (scanout + TMDS). They may be the same net.
@@ -10,6 +10,7 @@ module tsr_gpu #(
     parameter SCALE_LOG2 = 1,
     parameter MAX_TRIS = 64,
     parameter MAW = 16,
+    parameter UCODE = "spu_setup.hex",  // SPU image from scripts/spuasm.py
     parameter STRIP_PIX = RT_W << STRIP_LOG2,
     parameter OAW = $clog2(STRIP_PIX),
     parameter CAW = OAW + 1,
@@ -133,8 +134,9 @@ module tsr_gpu #(
 
     // ------------------------------------------------------------------ CP + setup
     wire        su_start, su_done, su_accepted, su_busy, su_we;
-    wire [31:0] v0xy, v0zc, v1xy, v1zc, v2xy, v2zc, su_scx, su_scy;
-    wire [7:0]  su_flags;
+    wire        rf_we;
+    wire [4:0]  rf_waddr;
+    wire [31:0] rf_wdata;
     wire [SW-1:0] su_wslot;
     wire [4:0]  su_widx;
     wire [35:0] su_wdata;
@@ -143,16 +145,15 @@ module tsr_gpu #(
         .clk(clk_core), .rst(rst_core), .enable(cp_enable),
         .ring_base(ring_base), .ring_mask(ring_mask), .wptr(wptr), .rptr(rptr),
         .mem_raddr(ring_raddr), .mem_re(ring_re), .mem_rdata(ring_rdata),
-        .su_start(su_start), .v0xy(v0xy), .v0zc(v0zc), .v1xy(v1xy), .v1zc(v1zc),
-        .v2xy(v2xy), .v2zc(v2zc), .su_flags(su_flags), .su_scx(su_scx), .su_scy(su_scy),
-        .su_done(su_done), .su_accepted(su_accepted), .tri_accepted(tri_accepted),
+        .rf_we(rf_we), .rf_waddr(rf_waddr), .rf_wdata(rf_wdata),
+        .su_start(su_start), .su_done(su_done), .su_accepted(su_accepted), .tri_accepted(tri_accepted),
         .end_frame(end_frame), .clear_color(cp_clear), .back_ready(back_ready),
         .fence(fence), .busy(cp_busy));
 
-    tsr_setup #(.RT_W(RT_W), .RT_H(RT_H), .SW(SW)) u_setup (
-        .clk(clk_core), .rst(rst_core), .start(su_start),
-        .v0xy(v0xy), .v0zc(v0zc), .v1xy(v1xy), .v1zc(v1zc), .v2xy(v2xy), .v2zc(v2zc),
-        .flags(su_flags), .scx(su_scx), .scy(su_scy), .slot(back_slot),
+    tsr_spu #(.SW(SW), .UCODE(UCODE)) u_spu (
+        .clk(clk_core), .rst(rst_core),
+        .host_we(rf_we), .host_waddr(rf_waddr), .host_wdata(rf_wdata),
+        .start(su_start), .slot(back_slot),
         .busy(su_busy), .done(su_done), .accepted(su_accepted),
         .we(su_we), .wslot(su_wslot), .widx(su_widx), .wdata(su_wdata));
 

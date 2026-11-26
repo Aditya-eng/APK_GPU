@@ -63,8 +63,14 @@ def t_model():
 # ----------------------------------------------------------------------------- RTL helpers
 RTL_COMMON = [rel("rtl", "common", f) for f in ("tsr_ram_sdp.v", "tsr_sync.v")]
 RTL_VIDEO = [rel("rtl", "video", f) for f in ("tsr_video_timing.v", "tsr_tmds_enc.v", "tsr_scanout.v")]
-RTL_GPU = [rel("rtl", "gpu", f) for f in ("tsr_divider.v", "tsr_setup.v", "tsr_store.v", "tsr_raster.v",
+RTL_GPU = [rel("rtl", "gpu", f) for f in ("tsr_divider.v", "tsr_spu.v", "tsr_store.v", "tsr_raster.v",
                                           "tsr_cmdproc.v", "tsr_gpu.v")]
+
+
+def spu_image(d):
+    """Assemble the setup microcode into work directory d (the RTL loads ./spu_setup.hex)."""
+    tools.run([sys.executable, rel("scripts", "spuasm.py"), rel("rtl", "gpu", "spu_setup.spu"),
+               os.path.join(d, "spu_setup.hex")], quiet=True)
 
 
 LAST_OUT = ""
@@ -154,7 +160,8 @@ def t_setup():
     d = tools.mkdir("setup")
     tools.run([REF, "setupvec", "2026", str(SETUP_VECTORS), os.path.join(d, "setup_in.hex"),
                os.path.join(d, "setup_exp.hex")])
-    ok, _ = iverilog("setup", "tb_setup", [rel("rtl", "gpu", "tsr_divider.v"), rel("rtl", "gpu", "tsr_setup.v")]
+    spu_image(d)
+    ok, _ = iverilog("setup", "tb_setup", RTL_COMMON + [rel("rtl", "gpu", "tsr_divider.v"), rel("rtl", "gpu", "tsr_spu.v")]
                      + tb("tb_setup.v"), defines={"NVEC": str(SETUP_VECTORS)})
     return ok
 
@@ -177,6 +184,7 @@ def gpu_stream(d, scenes):
 def run_gpu(name, same_clk):
     d = tools.mkdir(name)
     nwords, nexp, fence = gpu_stream(d, ["basic", "cube"])
+    spu_image(d)
     defines = {"NWORDS": str(nwords), "NEXP": str(nexp), "EXP_FENCE": str(fence)}
     if same_clk:
         defines["SAME_CLK"] = "1"
@@ -238,6 +246,7 @@ DEMO_SOURCES = [rel("sw", "fw", "demo", "main.c"), rel("sw", "fw", "demo", "cube
 def t_soc():
     d = tools.mkdir("soc")
     mkfw.build(d, "fw", DEMO_SOURCES, stack_top="0x1800", arch="rv32i")  # 9K config: HAS_M = 0
+    spu_image(d)
     nexp = 4
     tools.run([REF, "scene", "cubeseq", str(nexp), os.path.join(d, "cmds.hex")], quiet=True)
     tools.run([REF, "render", os.path.join(d, "cmds.hex"), os.path.join(d, "exp")], quiet=True)

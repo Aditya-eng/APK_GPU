@@ -14,22 +14,22 @@ in both, and the regression suite (`sim/run.py`) checks them against each other.
 ## 1. Block diagram
 
 ```
-          host (RV32IM soft CPU on 9K, PCIe/ARM host on mid-range)
+          host (Tessera RV32I soft CPU on 9K, PCIe/ARM host on mid-range)
                    │ writes command packets into a ring in memory
                    ▼
 ┌──────────────────────────────────────────────────────────────────┐
 │ CP  command processor: fetch ring words, decode packets,          │
-│     hold render state, frame fences                               │
+│     frame fences; render state lives in the SPU registers         │
 └──────┬───────────────────────────────────────────────────────────┘
        │ triangle (3 screen-space vertices + state)
        ▼
 ┌──────────────┐   records    ┌───────────────────────────────┐
-│ SETUP engine │ ───────────► │ TRIANGLE STORE (double buffer)│
-│ edges, bbox, │  (back buf)  │ front = being displayed       │
-│ plane eqns   │              │ back  = being built           │
-└──────────────┘              └───────────────┬───────────────┘
-   1 multiplier,                              │ front records
-   1 iterative divider                        ▼
+│ SPU (micro-  │ ───────────► │ TRIANGLE STORE (double buffer)│
+│ coded setup):│  (back buf)  │ front = being displayed       │
+│ edges, bbox, │              │ back  = being built           │
+│ plane eqns   │              └───────────────┬───────────────┘
+└──────────────┘                              │ front records
+   1 ALU, 1 MAC, 1 divider                    ▼
                               ┌───────────────────────────────┐
                               │ STRIP RASTERIZER              │
                               │ clear → for each triangle:    │
@@ -154,10 +154,28 @@ for each attribute p in (z, r8, g8, b8):
 
 `v0` is never swapped, so it is the provoking vertex for flat shading.
 
-The RTL uses one signed 18×18 multiplier feeding a 40-bit accumulator
-(time-multiplexed; the fill-rule bias is one more MAC operation and
-`gx·(cx−x0)` mod 2^38 is formed from three 17-bit chunks of `gx`) and one
-54-iteration restoring divider. A Gouraud triangle takes ≤ 545 core cycles.
+### Setup Processing Unit (SPU)
+
+Setup runs as microcode (`rtl/gpu/spu_setup.spu`, 212 instructions) on a small
+programmable engine, `rtl/gpu/tsr_spu.v`, assembled by `scripts/spuasm.py`:
+
+* 32 registers of 36 bits and the microcode share two 512×36 block RAMs (both
+  written together; port A also fetches microcode), so operand selection needs
+  no multiplexers. `r31` reads as zero.
+* One 36-bit ALU, one signed 18×18 multiply-accumulator into a 40-bit
+  accumulator (shift 0 / 17 / 34 for the chunked `gx·(cx−x0)` mod 2^38), and the
+  54-iteration divider. Two clocks per instruction plus divider stalls: at most
+  844 clocks per Gouraud triangle.
+* The command processor writes the TRI vertex words into `r0..r5` and the render
+  state into `r6` (flags), `r7`, `r8` (scissor, high bounds clamped to the render
+  target as they are stored — the same result as clamping in setup).
+* Instruction word `[35:31] op [30:26] d [25:21] a [20:16] b [15:0] imm`; ops:
+  `add sub addi min max sra4 sll4 unpk tlb mova` (ALU), `mset madd msub` (MAC),
+  `out` (write a record word in one of seven formats), `div`, `brz brneg brpos
+  brbc jmp`, `accept`, `reject`.
+
+Because setup is a program, the same engine can later run other per-triangle or
+per-vertex work (e.g. a fixed-point vertex transform) without new hardware.
 
 ---
 
