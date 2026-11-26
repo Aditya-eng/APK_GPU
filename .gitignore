@@ -1,0 +1,17 @@
+build/
+out/
+*.vvp
+*.vcd
+*.fst
+*.o
+*.exe
+*.elf
+*.bin
+*.fs
+*_pnr.json
+syn/**/*.json
+__pycache__/
+*.pyc
+.Xil/
+*.jou
+*.log

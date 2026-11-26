@@ -1,0 +1,305 @@
+# Tessera GPU — Architecture Specification (v0.1)
+
+Tessera is a fixed-function, tile/strip-based 3D rasterizer designed to scale
+from a micro FPGA (Sipeed Tang Nano 9K, Gowin GW1NR-9) up to mid-range parts
+(Artix-7 / Kintex-7 / Zynq UltraScale+ class). The name refers to the small
+tiles of a mosaic: the screen is rendered one on-chip strip at a time.
+
+This document is the **contract** between the RTL (`rtl/`) and the bit-exact
+golden model (`model/`). Every arithmetic rule below is implemented identically
+in both, and the regression suite (`sim/run.py`) checks them against each other.
+
+---
+
+## 1. Block diagram
+
+```
+          host (RV32IM soft CPU on 9K, PCIe/ARM host on mid-range)
+                   │ writes command packets into a ring in memory
+                   ▼
+┌──────────────────────────────────────────────────────────────────┐
+│ CP  command processor: fetch ring words, decode packets,          │
+│     hold render state, frame fences                               │
+└──────┬───────────────────────────────────────────────────────────┘
+       │ triangle (3 screen-space vertices + state)
+       ▼
+┌──────────────┐   records    ┌───────────────────────────────┐
+│ SETUP engine │ ───────────► │ TRIANGLE STORE (double buffer)│
+│ edges, bbox, │  (back buf)  │ front = being displayed       │
+│ plane eqns   │              │ back  = being built           │
+└──────────────┘              └───────────────┬───────────────┘
+   1 multiplier,                              │ front records
+   1 iterative divider                        ▼
+                              ┌───────────────────────────────┐
+                              │ STRIP RASTERIZER              │
+                              │ clear → for each triangle:    │
+                              │ bbox∩strip walk, edge test,   │
+                              │ Z test, Gouraud, dither       │
+                              └──────┬──────────────┬─────────┘
+                                     │ Z           │ RGB565
+                                     ▼              ▼
+                               ┌──────────┐  ┌──────────────────────┐
+                               │ Z strip  │  │ COLOR STRIP BUFFERS  │
+                               │ (1 strip)│  │ (2 strips, ping-pong)│
+                               └──────────┘  └──────────┬───────────┘
+                                         core clock ┄┄┄┄┼┄┄┄┄ pixel clock
+                                                        ▼
+                                          ┌──────────────────────────┐
+                                          │ SCANOUT  (2x scale)      │
+                                          │ → TMDS encode → DVI/HDMI │
+                                          └──────────────────────────┘
+```
+
+### Beam racing ("no framebuffer") mode — the 9K configuration
+
+A GW1NR-9 has 58.5 KB of block RAM, far too little for a framebuffer plus a
+Z-buffer. Tessera therefore keeps **no framebuffer at all**:
+
+* The triangle list of a frame is stored (as setup records) in the triangle
+  store. The *front* half is re-rendered **every refresh**, strip by strip,
+  just ahead of the beam. The *back* half is filled by the CP for the next frame.
+* A strip is `STRIP_H` render-target rows (8 on the 9K). While the scanout
+  displays strip *n* from colour buffer `n & 1`, the rasterizer renders strip
+  *n+1* into the other buffer. A buffer is reused only after the scanout reports
+  it has finished displaying it.
+* Swap of front/back happens at the start of vertical blanking, and only if the
+  CP has seen `END_FRAME` for the back frame. A frame that is not replaced is
+  simply re-rendered, so the picture is persistent without memory.
+* If the rasterizer misses a strip deadline (too much work in one strip) the
+  strip is shown partially rendered and `UNDERRUN_COUNT` increments. At the
+  next vertical blank the rasterizer resynchronises to strip 0.
+
+On mid-range parts the same rasterizer writes finished strips/tiles to a DRAM
+framebuffer instead ("resolve mode", roadmap phase 6), lifting the per-strip
+deadline.
+
+---
+
+## 2. Configuration parameters
+
+| Parameter | 9K value | Meaning |
+|---|---|---|
+| `RT_W`, `RT_H` | 320, 240 | render-target size in pixels (≤ 2048) |
+| `STRIP_H` | 8 | rows per strip; `RT_H % STRIP_H == 0` |
+| `SCALE` | 2 | scanout pixel replication (640×480 display) |
+| `MAX_TRIS` | 64 | triangle records per frame buffer |
+| Video | 640×480@60, 800×525 total, 25.2 MHz | DVI timing |
+
+---
+
+## 3. Number formats
+
+| Quantity | Format | Notes |
+|---|---|---|
+| vertex x, y | s11.4 in a signed 16-bit field | pixel *(px,py)* is sampled at its centre *(16px+8, 16py+8)* |
+| vertex z | u16 | 0 = near, 0xFFFF = far; must be affine in screen space (e.g. `a − b/z_view`) |
+| vertex colour | RGB565 | expanded to 8 bits by bit replication: `r8 = {r5, r5[4:2]}`, `g8 = {g6, g6[5:4]}` |
+| edge value E | 36-bit signed | units of (1/16 px)²; `|E| < 2^34` is guaranteed by the coordinate range |
+| edge steps | `dEx = −16·By`, `dEy = 16·Bx` | per pixel; `Bx, By` are 17-bit signed |
+| attribute P (z,r,g,b) | 34-bit two's complement, 16 fraction bits | **all attribute arithmetic is modulo 2^34** |
+| colour buffer | RGB565 | |
+| Z buffer | u16 | cleared to 0xFFFF every strip |
+
+### Why modulo-2^34 attributes are safe
+
+The attribute value at a *covered* pixel centre is a convex combination of the
+vertex values plus a tiny gradient-truncation error, so it always lies in
+`[−2^16, 2^32+2^16)` — representable in 34 bits. Because the rasterizer only
+ever *adds* constants (`P += gx`, `Prow += gy`) and multiplies by integers,
+computing everything modulo 2^34 yields exactly the true value at covered
+pixels, no matter how large intermediate values become at uncovered bbox
+corners of sliver triangles. This keeps the datapath narrow without any
+gradient clamping. Edge values are **not** treated this way — their sign is
+needed at every visited pixel — so they carry full 36-bit range.
+
+---
+
+## 4. Triangle setup (exact integer algorithm)
+
+Input: vertices `v0, v1, v2` (x, y, z, rgb565), state `flags`, scissor.
+All arithmetic is exact integer; `>>` is arithmetic (floor) shift; `/` is
+division truncating toward zero.
+
+```
+dx1 = x1-x0;  dy1 = y1-y0;  dx2 = x2-x0;  dy2 = y2-y0
+area = dx1*dy2 - dx2*dy1                         # twice the signed area, (1/16 px)^2
+if area == 0                     -> reject
+if CULL_POS and area > 0         -> reject       # area>0 == clockwise on a y-down screen
+if CULL_NEG and area < 0         -> reject
+if area < 0: swap(v1, v2); swap(dx1,dx2); swap(dy1,dy2); area = -area
+                                                 # canonical: clockwise, inside == E >= 0
+edges  e0 = v0->v1,  e1 = v1->v2,  e2 = v2->v0   # edge a->b
+  Bx = xb-xa;  By = yb-ya
+  top_left = (By < 0) or (By == 0 and Bx > 0)
+  bias = top_left ? 0 : 1                        # top-left fill rule
+bbox (pixels):  xmin = (min(x)+7) >> 4;  xmax = (max(x)-8) >> 4   (same for y)
+  clamp to scissor; if xmin > xmax or ymin > ymax -> reject
+cx = 16*xmin + 8;  cy = 16*ymin + 8               # centre of bbox origin pixel
+E00[e] = (cy-ya)*Bx - (cx-xa)*By - bias           # edge value at origin pixel
+for each attribute p in (z, r8, g8, b8):
+  if p is a colour and not GOURAUD:
+      P00 = p0 << 16;  gx = gy = 0                # flat: provoking vertex = v0
+  else:
+      dp1 = p1-p0;  dp2 = p2-p0
+      nx = dp1*dy2 - dp2*dy1;   ny = dp2*dx1 - dp1*dx2
+      gx = (nx << 20) / area;   gy = (ny << 20) / area    # per-pixel gradient, 16 frac bits
+      t  = gx*(cx-x0) + gy*(cy-y0)                         # evaluated mod 2^38
+      P00 = (p0 << 16) + (t >> 4)                          # mod 2^34
+  store P00, gx, gy modulo 2^34
+```
+
+`v0` is never swapped, so it is the provoking vertex for flat shading.
+
+The RTL uses one signed 18×18 multiplier (time-multiplexed; `gx·(cx−x0)` mod
+2^38 is formed from three 17-bit chunks of `gx`) and one 56-iteration restoring
+divider. A triangle takes ≈ 520 core cycles to set up.
+
+---
+
+## 5. Strip rasterization (exact)
+
+```
+for strip s:  y0 = s*STRIP_H;  y1 = y0 + STRIP_H - 1
+  colour[] = CLEAR_COLOR (of the front frame);  Z[] = 0xFFFF
+  for each record in submission order:
+    if ymax < y0 or ymin > y1: skip
+    r0 = max(ymin, y0);  r1 = min(ymax, y1);  dy = r0 - ymin
+    Erow[e] = E00[e] + dy*16*Bx[e]
+    Prow[a] = P00[a] + dy*gy[a]               (mod 2^34)
+    for y in r0..r1:
+      E = Erow;  P = Prow
+      for x in xmin..xmax:
+        if E[0] >= 0 and E[1] >= 0 and E[2] >= 0:  shade(x, y, P)
+        E[e] += -16*By[e];   P[a] += gx[a]
+      Erow[e] += 16*Bx[e];   Prow[a] += gy[a]
+```
+
+The hardware ends a row early once it leaves the triangle (a row of a convex
+region is one span). This changes timing only, never the image.
+
+**shade(x, y, P)**
+
+```
+z  = clamp(P_z >> 16, 0, 65535)          (P interpreted as signed 34-bit)
+c8 = clamp(P_c >> 16, 0, 255)            for r, g, b
+pass = ZFUNC: ALWAYS | z < Zbuf | z <= Zbuf | z > Zbuf
+if pass:
+  colour = pack565(r8, g8, b8, x, y)
+  if ZWRITE: Zbuf = z
+pack565 without DITHER: (r8>>3, g8>>2, b8>>3)
+pack565 with DITHER:    d = BAYER4[y&3][x&3]   (0 8 2 10 / 12 4 14 6 / 3 11 1 9 / 15 7 13 5)
+                        r5 = min(255, r8 + (d>>1)) >> 3
+                        g6 = min(255, g8 + (d>>2)) >> 2
+                        b5 = min(255, b8 + (d>>1)) >> 3
+```
+
+---
+
+## 6. Command packets
+
+The CP reads 32-bit words from a ring (`RING_BASE`, `RING_MASK`) between the
+read pointer it owns (`RING_RPTR`) and the host-written `RING_WPTR`.
+Header: `[31:24]` opcode, `[23:0]` arguments.
+
+| Opcode | Name | Payload | Effect |
+|---|---|---|---|
+| 0x00 | `NOP` | — | — |
+| 0x01 | `SET_REG` | hdr `[7:0]` first reg, `[15:8]` count n; then n words | write state registers |
+| 0x02 | `TRI` | 6 words: `v0.xy v0.zc v1.xy v1.zc v2.xy v2.zc` | set up one triangle into the back frame |
+| 0x03 | `END_FRAME` | — | back frame complete; CP stalls until it is swapped to front at vblank |
+| 0x04 | `FENCE` | hdr `[23:0]` value | `FENCE = value` once all earlier work has been consumed |
+
+Vertex words: `xy = {y[15:0], x[15:0]}`, `zc = {z[15:0], rgb565[15:0]}`.
+More than `MAX_TRIS` accepted triangles in one frame are dropped and set the
+sticky `TRI_OVERFLOW` status bit.
+
+### State registers (written through `SET_REG`)
+
+| Index | Name | Reset | Fields |
+|---|---|---|---|
+| 0 | `RENDER_FLAGS` | 0 | `[0]` CULL_POS, `[1]` CULL_NEG, `[3:2]` ZFUNC (0 always, 1 less, 2 lequal, 3 greater), `[4]` ZWRITE, `[5]` GOURAUD, `[6]` DITHER |
+| 1 | `CLEAR_COLOR` | 0 | `[15:0]` RGB565, latched into the frame at `END_FRAME` |
+| 2 | `SCISSOR_X` | `{RT_W-1, 0}` | `[11:0]` xmin, `[27:16]` xmax |
+| 3 | `SCISSOR_Y` | `{RT_H-1, 0}` | `[11:0]` ymin, `[27:16]` ymax |
+
+`RENDER_FLAGS` and scissor are captured **per triangle** at setup time.
+
+---
+
+## 7. MMIO registers (host view, GPU base)
+
+| Offset | Name | Access | Description |
+|---|---|---|---|
+| 0x00 | `ID` | R | `0x54535231` ("TSR1") |
+| 0x04 | `STATUS` | R | `[0]` CP busy, `[1]` back frame queued (waiting for swap), `[2]` raster busy, `[3]` TRI_OVERFLOW (sticky) |
+| 0x08 | `RING_BASE` | RW | ring start, word address in shared RAM |
+| 0x0C | `RING_MASK` | RW | ring size in words − 1 (power of two) |
+| 0x10 | `RING_WPTR` | RW | host write offset (words) |
+| 0x14 | `RING_RPTR` | R | CP read offset (words) |
+| 0x18 | `CTRL` | RW | `[0]` CP enable |
+| 0x1C | `FENCE` | R | last fence value |
+| 0x20 | `VBLANK_COUNT` | R | vertical blanks seen |
+| 0x24 | `SWAP_COUNT` | R | frames presented |
+| 0x28 | `UNDERRUN_COUNT` | R | strips that missed their deadline |
+| 0x2C | `FRONT_TRIS` | R | triangles in the displayed frame |
+
+---
+
+## 8. Tang Nano 9K SoC memory map
+
+| Range | Device |
+|---|---|
+| `0x0000_0000 – 0x0000_1FFF` | 8 KB RAM (code, data, stack, command ring); 2nd port owned by the CP |
+| `0x1000_0000 – 0x1000_00FF` | GPU MMIO (section 7) |
+| `0x2000_0000` | `LEDS` (W, 6 bits, active-high in software) |
+| `0x2000_0004` | `UART_TX` (W byte / R `[0]` busy), 115200 8N1 |
+| `0x2000_0008` | `BUTTONS` (R, `[1:0]`) |
+| `0x2000_000C` | `CYCLES` (R, free-running core-clock counter) |
+| `0x2000_0010` | `SIM_EXIT` (W, ends simulation; ignored in hardware) |
+
+The CPU is Tessera's own RV32IM core (`rtl/cpu/tsr_rv32.v`): multi-cycle,
+iterative multiply/divide, no CSRs or interrupts. Firmware is C compiled with
+`riscv64-unknown-elf-gcc -march=rv32im -mabi=ilp32`.
+
+---
+
+## 9. Clocking and CDC
+
+* `clk_pix` drives video timing, scanout and TMDS encoding.
+* `clk_core` drives CP, setup, rasterizer, CPU and triangle store.
+* The colour strip buffers are simple dual-port RAMs written on `clk_core` and
+  read on `clk_pix` — the only data path crossing domains.
+* Two control events cross pix→core: `strip_done` and `frame_start`, each as a
+  toggle through a 2-flop synchroniser (`tsr_sync_pulse`). Events are thousands
+  of cycles apart, so none are lost. Quasi-static configuration needs no
+  crossing.
+* On the 9K v0.1 bitstream both clocks are the same 25.2 MHz net; the testbench
+  also runs them at different frequencies to prove the CDC logic.
+
+---
+
+## 10. Block RAM budget (9K)
+
+| Memory | Geometry | 18 Kbit blocks |
+|---|---|---|
+| Colour strips (×2) | 5120 × 16 | 5 |
+| Z strip | 2560 × 16 | 3 (2.5) |
+| Triangle store (2 × 64 records × 20 words) | 2560 × 36 | 5 |
+| CPU RAM 8 KB (4 byte lanes) | 4 × 2048 × 8 | 4 |
+| CPU register file | 32 × 32 | 0–1 (LUT RAM or BSRAM) |
+| **Total** | | **≈ 18 of 26** |
+
+---
+
+## 11. Verification strategy
+
+1. `model/` — C++ golden model (setup, raster, CP) that defines the expected
+   image of any command stream; also checks the fill rule (shared edges are
+   covered exactly once).
+2. Unit testbenches (Icarus Verilog): TMDS encode/decode round trip, setup
+   records vs model, rasterized strips vs model.
+3. GPU testbench: command stream → full GPU → scanout → TMDS → decoded frame,
+   compared pixel-exact with the model.
+4. CPU tests: instruction self-checks and C programs on the RTL core.
+5. SoC testbench: the real firmware drives the GPU; the command stream it
+   produces is compared against the same firmware compiled for the host.
