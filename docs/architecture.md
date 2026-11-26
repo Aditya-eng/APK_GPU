@@ -133,7 +133,7 @@ edges  e0 = v0->v1,  e1 = v1->v2,  e2 = v2->v0   # edge a->b
   top_left = (By < 0) or (By == 0 and Bx > 0)
   bias = top_left ? 0 : 1                        # top-left fill rule
 bbox (pixels):  xmin = (min(x)+7) >> 4;  xmax = (max(x)-8) >> 4   (same for y)
-  clamp to scissor; if xmin > xmax or ymin > ymax -> reject
+  clamp to scissor and to the render target; if xmin > xmax or ymin > ymax -> reject
 cx = 16*xmin + 8;  cy = 16*ymin + 8               # centre of bbox origin pixel
 E00[e] = (cy-ya)*Bx - (cx-xa)*By - bias           # edge value at origin pixel
 for each attribute p in (z, r8, g8, b8):

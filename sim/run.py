@@ -88,7 +88,41 @@ def iverilog(name, top, sources, defines=None, plusargs=None, timeout=1800):
     return passed, d
 
 
-TESTS = {"model": t_model}
+def tb(*names):
+    return [os.path.join(TB, n) for n in names]
+
+
+def copy_into(d, src, dst_name):
+    with open(src, "rb") as fi, open(os.path.join(d, dst_name), "wb") as fo:
+        fo.write(fi.read())
+
+
+def to_png(d, txt, png):
+    p = os.path.join(d, txt)
+    if os.path.exists(p):
+        img.save_png(os.path.join(d, png), *img.load(p))
+
+
+# ----------------------------------------------------------------------------- phase 2
+def t_tmds():
+    ok, _ = iverilog("tmds", "tb_tmds", [rel("rtl", "video", "tsr_tmds_enc.v")] + tb("tb_tmds.v"))
+    return ok
+
+
+def t_video():
+    for s in ("basic", "cube"):
+        make_scene(s)
+    d = tools.mkdir("video")
+    copy_into(d, os.path.join(SCENES, "basic_0.565.hex"), "img0.hex")
+    copy_into(d, os.path.join(SCENES, "cube_1.565.hex"), "img1.hex")
+    ok, d = iverilog("video", "tb_video", RTL_COMMON + RTL_VIDEO + tb("tb_dvi_capture.v", "tb_video.v"),
+                     defines={"IMG0": '"img0.hex"', "IMG1": '"img1.hex"'})
+    to_png(d, "frame_0.txt", "frame_0.png")
+    to_png(d, "frame_1.txt", "frame_1.png")
+    return ok
+
+
+TESTS = {"model": t_model, "tmds": t_tmds, "video": t_video}
 
 
 def main(argv):

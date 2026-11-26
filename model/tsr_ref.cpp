@@ -191,7 +191,12 @@ static int cmd_render(const char* in, const char* prefix) {
         const Frame& fr = cp.frames[k];
         char path[1024];
         std::snprintf(path, sizeof path, "%s_%zu.ppm", prefix, k);
-        write_ppm(path, cfg.rt_w, cfg.rt_h, render_frame(cfg, fr));
+        const std::vector<uint16_t> img = render_frame(cfg, fr);
+        write_ppm(path, cfg.rt_w, cfg.rt_h, img);
+        std::snprintf(path, sizeof path, "%s_%zu.565.hex", prefix, k);
+        FILE* fh = std::fopen(path, "w");
+        for (uint16_t c : img) std::fprintf(fh, "%04x\n", c);
+        std::fclose(fh);
         std::snprintf(path, sizeof path, "%s_%zu.rec.hex", prefix, k);
         FILE* f = std::fopen(path, "w");
         std::fprintf(f, "%09x\n%09x\n", unsigned(fr.tris.size()), unsigned(fr.clear));
@@ -282,7 +287,8 @@ static int check_coverage(const char* scene, int frames, int gx, int gy) {
                 }
         }
     }
-    std::printf("fill rule [%s]: %s (%d bad pixels)\n", scene, bad ? "FAIL" : "ok", bad);
+    std::printf("fill rule [%s, %dx%d cells]: %s (%d bad pixels)\n", scene, gx, gy,
+                bad ? "FAIL" : "ok", bad);
     return bad != 0;
 }
 

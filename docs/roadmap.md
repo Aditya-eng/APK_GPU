@@ -5,8 +5,8 @@ Status legend: ✅ done and verified in simulation · 🔶 in progress · ⬜ pl
 | Phase | Scope | Status |
 |---|---|---|
 | 0 | Platform choice, architecture contract, repo layout | ✅ |
-| 1 | Bit-exact C++ golden model, image tools, regression runner | ⬜ |
-| 2 | Video: 640×480 timing, strip scanout, TMDS/DVI encoder | ⬜ |
+| 1 | Bit-exact C++ golden model, image tools, regression runner | ✅ |
+| 2 | Video: 640×480 timing, strip scanout, TMDS/DVI encoder | ✅ |
 | 3 | Command processor + ring; own RV32IM host CPU + firmware | ⬜ |
 | 4 | Triangle setup engine + strip rasterizer (edge, Z, Gouraud, dither) | ⬜ |
 | 5 | Texture unit: 4×4-swizzled textures, palette, bilinear, small cache | ⬜ |
