@@ -21,7 +21,7 @@ module tb_video;
     reg         we = 0;
     reg  [12:0] waddr = 0;
     reg  [15:0] wdata = 0;
-    tsr_ram_sdp #(.W(16), .DEPTH(2 * STRIP_PIX)) u_strips (
+    tsr_ram_sdp #(.W(16), .DEPTH(8192)) u_strips (  // {bank, 12-bit offset}
         .wclk(clk_core), .we(we), .waddr(waddr), .wdata(wdata),
         .rclk(clk_pix), .re(re), .raddr(raddr), .rdata(rdata));
 
@@ -70,7 +70,7 @@ module tb_video;
                 end
             end else begin
                 we <= 1;
-                waddr <= (n[0] ? STRIP_PIX : 0) + k;
+                waddr <= {n[0], k[11:0]};
                 wdata <= frame_id[0] ? img1[n * STRIP_PIX + k] : img0[n * STRIP_PIX + k];
                 k <= k + 1;
                 if (k == STRIP_PIX - 1) begin

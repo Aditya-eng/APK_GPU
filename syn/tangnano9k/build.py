@@ -1,0 +1,85 @@
+"""Tang Nano 9K bitstream, open-source flow:
+firmware (RV32IM GCC) -> Yosys synth_gowin -> nextpnr-himbaechel -> gowin_pack.
+
+    python syn/tangnano9k/build.py [--seed N]
+
+Output: build/tangnano9k/tessera.fs plus yosys.log / nextpnr.log / report.json.
+Program the board (SRAM, lost at power-off):
+    openFPGALoader -b tangnano9k build/tangnano9k/tessera.fs
+Program the on-board flash (persistent):
+    openFPGALoader -b tangnano9k -f build/tangnano9k/tessera.fs
+"""
+import json
+import os
+import re
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(HERE)), "scripts"))
+import mkfw  # noqa: E402
+import tools  # noqa: E402
+
+RTL = [
+    "rtl/common/tsr_ram_sdp.v", "rtl/common/tsr_ram_dp.v", "rtl/common/tsr_sync.v",
+    "rtl/video/tsr_video_timing.v", "rtl/video/tsr_tmds_enc.v", "rtl/video/tsr_scanout.v",
+    "rtl/gpu/tsr_divider.v", "rtl/gpu/tsr_setup.v", "rtl/gpu/tsr_store.v", "rtl/gpu/tsr_raster.v",
+    "rtl/gpu/tsr_cmdproc.v", "rtl/gpu/tsr_gpu.v",
+    "rtl/cpu/tsr_rv32_muldiv.v", "rtl/cpu/tsr_rv32.v",
+    "rtl/soc/tsr_uart_tx.v", "rtl/soc/tsr_soc.v",
+    "rtl/platform/tangnano9k/tangnano9k_top.v",
+]
+CST = "rtl/platform/tangnano9k/tangnano9k.cst"
+FW = ["sw/fw/demo/main.c", "sw/fw/demo/cube_scene.c", "sw/common/tsr_ring.c"]
+DEVICE, FAMILY = "GW1NR-LV9QN88PC6/I5", "GW1N-9C"
+
+
+def main(argv):
+    seed = argv[argv.index("--seed") + 1] if "--seed" in argv else "1"
+    d = tools.mkdir("tangnano9k")
+    root = tools.ROOT
+
+    def rel(p):  # paths relative to the build dir (tools choke on spaces in absolute paths)
+        return os.path.relpath(os.path.join(root, p), d).replace("\\", "/")
+
+    print("== firmware")
+    mkfw.build(d, "fw", [os.path.join(root, f) for f in FW], stack_top="0x1800", arch="rv32i")
+
+    print("== yosys")
+    with open(os.path.join(d, "synth.ys"), "w") as f:
+        f.write(f"read_verilog -sv -I{rel('rtl/common')} " + " ".join(rel(p) for p in RTL) + "\n")
+        # -family gw1n enables DSP mapping. Yosys puts OBUFs after the ELVDS_OBUF
+        # outputs; nextpnr-himbaechel pairs them when both the P and N pins are
+        # constrained (tangnano9k.cst). Ports with explicit IBUF/OBUF are left alone.
+        f.write("synth_gowin -family gw1n -top tangnano9k_top -json tessera.json\n")
+        f.write("tee -o synth_stat.txt stat\n")
+    tools.run([tools.YOSYS, "-q", "-l", "yosys.log", "-s", "synth.ys"], cwd=d, timeout=3600)
+
+    print("== nextpnr-himbaechel")
+    r = tools.run([tools.NEXTPNR, "--json", "tessera.json", "--write", "tessera_pnr.json",
+                   "--device", DEVICE, "--vopt", f"family={FAMILY}", "--vopt", f"cst={rel(CST)}",
+                   "--freq", "25.2", "--seed", seed, "--report", "report.json", "-l", "nextpnr.log"],
+                  cwd=d, check=False, timeout=3600)
+    if r.returncode != 0:
+        print(r.stdout[-3000:], r.stderr[-3000:])
+        raise SystemExit("nextpnr failed (see build/tangnano9k/nextpnr.log)")
+
+    print("== gowin_pack")
+    tools.run([tools.GOWIN_PACK, "-d", FAMILY, "-o", "tessera.fs", "tessera_pnr.json"], cwd=d)
+
+    # ---------------------------------------------------------------- summary
+    rep = json.load(open(os.path.join(d, "report.json")))
+    print("\nutilisation:")
+    for k, v in sorted(rep.get("utilization", {}).items()):
+        if v.get("used", 0):
+            print(f"  {k:12s} {v['used']:6d} / {v['available']:6d}  ({100.0 * v['used'] / v['available']:.0f}%)")
+    print("timing:")
+    for k, v in rep.get("fmax", {}).items():
+        print(f"  {k:40s} achieved {v['achieved']:7.2f} MHz  (constraint {v['constraint']:.2f} MHz)")
+    log = open(os.path.join(d, "nextpnr.log")).read()
+    fails = re.findall(r"ERROR: Max frequency .*|FAIL.*", log)
+    print("bitstream: build/tangnano9k/tessera.fs" + ("  (TIMING FAILURES)" if fails else ""))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -14,7 +14,8 @@ module tsr_scanout #(
     parameter V_ACTIVE = 480, parameter V_FP = 10, parameter V_SYNC = 2,  parameter V_BP = 33,
     parameter H_POL = 0, parameter V_POL = 0,
     parameter STRIP_PIX = RT_W << STRIP_LOG2,
-    parameter AW = $clog2(2 * STRIP_PIX)
+    parameter OAW = $clog2(STRIP_PIX),
+    parameter AW = OAW + 1  // {bank, offset}
 ) (
     input  wire          clk,
     input  wire          rst,
@@ -45,10 +46,9 @@ module tsr_scanout #(
     wire [11:0] fy = v >> SCALE_LOG2;
     wire [STRIP_LOG2-1:0] row = fy[STRIP_LOG2-1:0];
     wire        bufsel = fy[STRIP_LOG2];
-    localparam [AW-1:0] BUF1_BASE = STRIP_PIX;
-    wire [AW-1:0] row_base = row * RT_W;
-    wire [AW-1:0] fx_a = fx;  // zero-extend / truncate to the address width
-    assign buf_raddr = (bufsel ? BUF1_BASE : {AW{1'b0}}) + row_base + fx_a;
+    wire [OAW-1:0] row_base = row * RT_W;
+    wire [OAW-1:0] fx_a = fx;  // zero-extend / truncate to the offset width
+    assign buf_raddr = {bufsel, row_base + fx_a};
     assign buf_re = de0;
 
     localparam LINE_LSBS = STRIP_LOG2 + SCALE_LOG2;

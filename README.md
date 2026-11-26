@@ -2,11 +2,11 @@
 
 A from-scratch, fixed-function 3D GPU for FPGAs: a command processor, a
 hardware triangle-setup engine and a strip-based rasterizer with Z-buffer,
-Gouraud shading and ordered dithering, driving DVI/HDMI directly.
+Gouraud shading and ordered dithering, driving DVI/HDMI directly — plus
+Tessera's own RISC-V CPU as the host that feeds it.
 
-It is designed to run on a **Sipeed Tang Nano 9K** (GW1NR-9, with Tessera's
-own RV32IM soft CPU as the host) and to scale to a **mid-range FPGA**
-(Artix-7 / Kintex-7 / Zynq UltraScale+) with the same RTL.
+It targets a **Sipeed Tang Nano 9K** (GW1NR-9) today and is parameterised to
+scale to a **mid-range FPGA** (Artix-7 / Kintex-7 / Zynq UltraScale+).
 
 The 9K has 58 KB of block RAM, so Tessera keeps **no framebuffer**: it stores
 the frame's triangle list and re-renders the screen every refresh, one 8-row
@@ -16,31 +16,54 @@ strip ahead of the beam ("beam racing").
 * Boards and resource budgets: [docs/platforms.md](docs/platforms.md)
 * Phases and status: [docs/roadmap.md](docs/roadmap.md)
 
+## What works (in simulation, pixel-exact against the C++ model)
+
+* Spinning Gouraud cube: firmware on the RTL CPU drives the GPU through the
+  command ring; decoded DVI frames equal the model's images of the same frames.
+* Setup engine: 4000 random triangles, every record word bit-exact.
+* Rasterizer: 14 frames (fill-rule meshes, random 64-triangle scenes, Z modes,
+  scissor, dither) pixel-exact; CDC with unrelated core/pixel clocks.
+* CPU: RV32I and RV32IM builds checked against the same C program on the host.
+
 ## Layout
 
 ```
 rtl/common    shared RTL: RAMs, CDC synchronisers
 rtl/video     video timing, strip scanout, TMDS encoder
-rtl/gpu       command processor, setup engine, divider, strip rasterizer, GPU top
-rtl/cpu       tsr_rv32 — RV32IM multi-cycle core
+rtl/gpu       command processor, setup engine, divider, triangle store, rasterizer, GPU top
+rtl/cpu       tsr_rv32 (RV32I / RV32IM multi-cycle core) and its mul/div unit
 rtl/soc       9K SoC: CPU + RAM + GPU + UART/LEDs
 rtl/platform  board tops and constraints (tangnano9k)
 model         C++ golden model and vector generators
 sim           testbenches and the regression runner
-sw            firmware (C, RV32IM), startup code, CPU tests
-syn           synthesis / place-and-route scripts
-scripts       image conversion and comparison helpers
+sw            firmware (C), startup code, CPU test
+syn           Tang Nano 9K open-source build, Artix-7 out-of-context synthesis
+scripts       tool paths, firmware builder, image helpers
 ```
 
 ## Quick start
 
 ```sh
-python sim/run.py            # build the model, run every testbench, compare images
-python syn/tangnano9k/build.py   # Yosys + nextpnr-himbaechel + gowin_pack → .fs bitstream
+python sim/run.py                    # model + all testbenches (the gpu test takes ~15 min)
+python sim/run.py model setup raster # a quick subset
+python syn/tangnano9k/build.py       # firmware -> Yosys -> nextpnr-himbaechel -> gowin_pack
+python syn/artix7/run.py             # Vivado OOC synthesis of the scaled-up core
 ```
 
-Tool paths are configured in `scripts/tools.py` (OSS CAD Suite, MSYS2 GCC,
-AMD Vitis RISC-V GCC).
+Tool paths live in `scripts/tools.py` (OSS CAD Suite, MSYS2 GCC, AMD Vitis
+RISC-V GCC, Vivado); override them with the `TSR_*` environment variables.
+
+## Running on a Tang Nano 9K
+
+1. `python syn/tangnano9k/build.py` produces `build/tangnano9k/tessera.fs`.
+2. Load it into SRAM (lost at power-off): `openFPGALoader -b tangnano9k build/tangnano9k/tessera.fs`
+   or into flash: `openFPGALoader -b tangnano9k -f build/tangnano9k/tessera.fs`.
+3. HDMI shows the spinning cube at 640×480@60 (25.2 MHz, DVI mode). The USB
+   serial port (115200 8N1) prints the GPU ID and, every 64 frames, the frame
+   and underrun counters. LED0–4 show a frame counter; LED5 lights on a CPU trap.
+   S1 resets.
+
+Not yet tried on real hardware — see docs/roadmap.md for what is verified.
 
 ## License
 

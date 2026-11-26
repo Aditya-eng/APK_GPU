@@ -10,7 +10,7 @@
 module tsr_setup #(
     parameter RT_W = 320,
     parameter RT_H = 240,
-    parameter RAW = 12
+    parameter SW = 7  // triangle-store slot width
 ) (
     input  wire           clk,
     input  wire           rst,
@@ -19,12 +19,13 @@ module tsr_setup #(
     input  wire [7:0]     flags,
     input  wire [31:0]    scx,
     input  wire [31:0]    scy,
-    input  wire [RAW-1:0] wbase,
+    input  wire [SW-1:0]  slot,
     output reg            busy,
     output reg            done,
     output reg            accepted,
     output reg            we,
-    output reg  [RAW-1:0] waddr,
+    output reg  [SW-1:0]  wslot,
+    output reg  [4:0]     widx,
     output reg  [35:0]    wdata
 );
     // ------------------------------------------------------------------ inputs
@@ -32,7 +33,7 @@ module tsr_setup #(
     reg [15:0] Z0, Z1, Z2, C0, C1, C2;
     reg [7:0]  fl;
     reg [11:0] sx_lo, sx_hi, sy_lo, sy_hi;
-    reg [RAW-1:0] base;
+    reg [SW-1:0] base;
 
     // ------------------------------------------------------------------ MAC unit
     localparam M_SET = 2'd0, M_ADD = 2'd1, M_SUB = 2'd2;
@@ -40,18 +41,14 @@ module tsr_setup #(
     reg  [1:0]        mac_mode;
     reg  [5:0]        mac_sh;
     reg signed [17:0] mac_a, mac_b;
-    reg signed [63:0] acc;
+    // 40 bits hold every result exactly (area/E00/nx/ny < 2^35) or modulo 2^38 (t).
+    reg signed [39:0] acc;
     wire signed [35:0] prod = mac_a * mac_b;
-    wire signed [63:0] prod_sh = {{28{prod[35]}}, prod} <<< mac_sh;
-    always @(posedge clk) begin
-        if (mac_v) begin
-            case (mac_mode)
-                M_SET:   acc <= prod_sh;
-                M_ADD:   acc <= acc + prod_sh;
-                default: acc <= acc - prod_sh;
-            endcase
-        end
-    end
+    wire signed [39:0] prod_sh = {{4{prod[35]}}, prod} <<< mac_sh;
+    wire               msub = (mac_mode == M_SUB);
+    wire [39:0]        acc_in = (mac_mode == M_SET) ? 40'd0 : acc;
+    wire [39:0]        acc_sum = acc_in + (msub ? ~prod_sh : prod_sh) + {39'd0, msub};  // one adder
+    always @(posedge clk) if (mac_v) acc <= acc_sum;
 
     // ------------------------------------------------------------------ divider
     reg         div_start;
@@ -77,10 +74,13 @@ module tsr_setup #(
     reg [3:0]         sub;
 
     // bounding box of the input vertices (order-independent, so valid after a swap)
-    wire signed [15:0] minx = (X0 < X1) ? ((X0 < X2) ? X0 : X2) : ((X1 < X2) ? X1 : X2);
-    wire signed [15:0] maxx = (X0 > X1) ? ((X0 > X2) ? X0 : X2) : ((X1 > X2) ? X1 : X2);
-    wire signed [15:0] miny = (Y0 < Y1) ? ((Y0 < Y2) ? Y0 : Y2) : ((Y1 < Y2) ? Y1 : Y2);
-    wire signed [15:0] maxy = (Y0 > Y1) ? ((Y0 > Y2) ? Y0 : Y2) : ((Y1 > Y2) ? Y1 : Y2);
+    // three comparisons per axis give both min and max
+    wire xl01 = X0 < X1, xl02 = X0 < X2, xl12 = X1 < X2;
+    wire yl01 = Y0 < Y1, yl02 = Y0 < Y2, yl12 = Y1 < Y2;
+    wire signed [15:0] minx = xl01 ? (xl02 ? X0 : X2) : (xl12 ? X1 : X2);
+    wire signed [15:0] maxx = xl01 ? (xl12 ? X2 : X1) : (xl02 ? X2 : X0);
+    wire signed [15:0] miny = yl01 ? (yl02 ? Y0 : Y2) : (yl12 ? Y1 : Y2);
+    wire signed [15:0] maxy = yl01 ? (yl12 ? Y2 : Y1) : (yl02 ? Y2 : Y0);
     wire signed [16:0] minx7 = minx + 17'sd7, maxx8 = maxx - 17'sd8;
     wire signed [16:0] miny7 = miny + 17'sd7, maxy8 = maxy - 17'sd8;
     wire signed [13:0] px_lo = minx7 >>> 4, px_hi = maxx8 >>> 4;
@@ -106,8 +106,7 @@ module tsr_setup #(
     wire signed [16:0] Bxe = (e == 2'd0) ? Bx0 : (e == 2'd1) ? Bx1 : Bx2;
     wire signed [16:0] Bye = (e == 2'd0) ? By0 : (e == 2'd1) ? By1 : By2;
     wire               biase = (e == 2'd0) ? bias0 : (e == 2'd1) ? bias1 : bias2;
-    wire signed [17:0] cy_ya = cy - ya, cx_xa = cx - xa;
-    wire signed [17:0] ox = cx - X0, oy = cy - Y0;
+    wire signed [17:0] cy_ya = cy - ya, cx_xa = cx - xa;  // with e == 0 these are oy, ox
 
     function tl(input signed [16:0] bx, input signed [16:0] by);  // top-left edge
         tl = (by < 0) || (by == 0 && bx > 0);
@@ -126,11 +125,13 @@ module tsr_setup #(
     endtask
     task write(input [4:0] idx, input [35:0] value);
         begin
-            we <= 1'b1; waddr <= base + idx; wdata <= value;
+            we <= 1'b1; wslot <= base; widx <= idx; wdata <= value;
         end
     endtask
 
     wire [33:0] p0_16 = {2'b00, pa0, 16'd0};
+    wire [35:0] nsel = (st == ST_DIVX) ? ny : nx;           // one negator for |nx|, |ny|
+    wire [33:0] nmag = nsel[35] ? -nsel[33:0] : nsel[33:0];
     wire [37:0] qneg = 38'd0 - div_quo[37:0];
 
     always @(posedge clk) begin
@@ -151,7 +152,7 @@ module tsr_setup #(
                     fl <= flags;
                     sx_lo <= scx[11:0]; sx_hi <= scx[27:16];
                     sy_lo <= scy[11:0]; sy_hi <= scy[27:16];
-                    base <= wbase;
+                    base <= slot;
                     busy <= 1'b1;
                     sub <= 4'd0;
                     st <= ST_DELTA;
@@ -206,7 +207,7 @@ module tsr_setup #(
                         st <= ST_E00;
                     end
                 end
-                ST_E00: begin  // E00[e] = (cy-ya)*Bx - (cx-xa)*By - bias
+                ST_E00: begin  // E00[e] = (cy-ya)*Bx - (cx-xa)*By - bias  (bias as a MAC op)
                     sub <= sub + 4'd1;
                     case (sub)
                         4'd0: begin
@@ -214,11 +215,14 @@ module tsr_setup #(
                             if (e == 2'd0) write(5'd1, {12'd0, bxmax[11:0], bxmin[11:0]});
                         end
                         4'd1: issue(cx_xa, {Bye[16], Bye}, M_SUB, 6'd0);
-                        4'd2: write(5'd5 + e, {2'b00, Bye, Bxe});
-                        4'd3: begin
-                            write(5'd2 + e, acc[35:0] - {35'd0, biase});
+                        4'd2: begin
+                            issue({17'd0, biase}, 18'sd1, M_SUB, 6'd0);
+                            write(5'd5 + e, {2'b00, Bye, Bxe});
+                        end
+                        4'd4: begin
+                            write(5'd2 + e, acc[35:0]);
                             sub <= 4'd0;
-                            if (e == 2'd2) begin a <= 2'd0; st <= ST_ATTR; end
+                            if (e == 2'd2) begin a <= 2'd0; e <= 2'd0; st <= ST_ATTR; end  // e = 0: ox, oy
                             else e <= e + 2'd1;
                         end
                         default: ;
@@ -249,7 +253,7 @@ module tsr_setup #(
                             4'd5: issue({dp1[16], dp1}, {dx2[16], dx2}, M_SUB, 6'd0);
                             4'd7: begin
                                 ny <= acc[35:0];
-                                div_num <= {(nx[35] ? -nx[33:0] : nx[33:0]), 20'd0};
+                                div_num <= {nmag, 20'd0};
                                 div_den <= area[33:0];
                                 div_start <= 1'b1;
                                 sub <= 4'd0;
@@ -261,7 +265,7 @@ module tsr_setup #(
                 end
                 ST_DIVX: if (div_done) begin
                     qx <= nx[35] ? qneg : div_quo[37:0];
-                    div_num <= {(ny[35] ? -ny[33:0] : ny[33:0]), 20'd0};
+                    div_num <= {nmag, 20'd0};
                     div_start <= 1'b1;
                     st <= ST_DIVY;
                 end
@@ -273,12 +277,12 @@ module tsr_setup #(
                 ST_P00: begin  // t = qx*ox + qy*oy (mod 2^38) from 17/17/4-bit chunks
                     sub <= sub + 4'd1;
                     case (sub)
-                        4'd0: issue({1'b0, qx[16:0]}, ox, M_SET, 6'd0);
-                        4'd1: issue({1'b0, qx[33:17]}, ox, M_ADD, 6'd17);
-                        4'd2: issue({14'd0, qx[37:34]}, ox, M_ADD, 6'd34);
-                        4'd3: issue({1'b0, qy[16:0]}, oy, M_ADD, 6'd0);
-                        4'd4: issue({1'b0, qy[33:17]}, oy, M_ADD, 6'd17);
-                        4'd5: issue({14'd0, qy[37:34]}, oy, M_ADD, 6'd34);
+                        4'd0: issue({1'b0, qx[16:0]}, cx_xa, M_SET, 6'd0);   // cx - x0
+                        4'd1: issue({1'b0, qx[33:17]}, cx_xa, M_ADD, 6'd17);
+                        4'd2: issue({14'd0, qx[37:34]}, cx_xa, M_ADD, 6'd34);
+                        4'd3: issue({1'b0, qy[16:0]}, cy_ya, M_ADD, 6'd0);   // cy - y0
+                        4'd4: issue({1'b0, qy[33:17]}, cy_ya, M_ADD, 6'd17);
+                        4'd5: issue({14'd0, qy[37:34]}, cy_ya, M_ADD, 6'd34);
                         4'd7: write(5'd8 + 5'd3 * a, {2'b00, p0_16 + acc[37:4]});
                         4'd8: write(5'd9 + 5'd3 * a, {2'b00, qx[33:0]});
                         4'd9: begin

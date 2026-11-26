@@ -63,7 +63,7 @@ def t_model():
 # ----------------------------------------------------------------------------- RTL helpers
 RTL_COMMON = [rel("rtl", "common", f) for f in ("tsr_ram_sdp.v", "tsr_sync.v")]
 RTL_VIDEO = [rel("rtl", "video", f) for f in ("tsr_video_timing.v", "tsr_tmds_enc.v", "tsr_scanout.v")]
-RTL_GPU = [rel("rtl", "gpu", f) for f in ("tsr_divider.v", "tsr_setup.v", "tsr_raster.v",
+RTL_GPU = [rel("rtl", "gpu", f) for f in ("tsr_divider.v", "tsr_setup.v", "tsr_store.v", "tsr_raster.v",
                                           "tsr_cmdproc.v", "tsr_gpu.v")]
 
 
@@ -142,7 +142,8 @@ def t_raster():
             lines.append(f"{name}_{k}.rec.hex {name}_{k}.565.hex")
     with open(os.path.join(d, "frames.txt"), "w") as f:
         f.write("\n".join(lines) + "\n")
-    ok, _ = iverilog("raster", "tb_raster", RTL_COMMON + [rel("rtl", "gpu", "tsr_raster.v")] + tb("tb_raster.v"))
+    ok, _ = iverilog("raster", "tb_raster", RTL_COMMON + [rel("rtl", "gpu", "tsr_store.v"), rel("rtl", "gpu", "tsr_raster.v")]
+                     + tb("tb_raster.v"))
     return ok
 
 
@@ -200,11 +201,12 @@ import mkfw  # noqa: E402
 RTL_CPU = [rel("rtl", "cpu", "tsr_rv32_muldiv.v"), rel("rtl", "cpu", "tsr_rv32.v")]
 
 
-def t_cpu():
-    d = tools.mkdir("cpu")
-    mkfw.build(d, "fw", [rel("sw", "tests", "cputest.c")])
+def run_cpu(name, has_m):
+    d = tools.mkdir(name)
+    mkfw.build(d, "fw", [rel("sw", "tests", "cputest.c")], arch="rv32im" if has_m else "rv32i")
     host = os.path.join(d, "cputest_host" + tools.EXE)
-    tools.run([tools.CC, "-O2", "-std=c99", "-o", host, rel("sw", "tests", "cputest.c")])
+    tools.run([tools.CC, "-O2", "-std=c99"] + ([] if has_m else ["-DSKIP_M"]) +
+              ["-o", host, rel("sw", "tests", "cputest.c")])
     host_out = tools.run([host], quiet=True, check=False).stdout
 
     def results(text):  # the per-section line and the final checksum line
@@ -212,15 +214,41 @@ def t_cpu():
         return [ln for ln in lines if ln.startswith("alu=") or ln.startswith("CHK")]
 
     expect = results(host_out)
-    ok, d = iverilog("cpu", "tb_cpu", RTL_CPU + tb("tb_cpu.v"))
+    ok, d = iverilog(name, "tb_cpu", RTL_CPU + tb("tb_cpu.v"), defines={"HAS_M": "1" if has_m else "0"})
     got = results(LAST_OUT)
     print(f"    host: {' | '.join(expect)}")
     print(f"    rtl:  {' | '.join(got)}")
     return ok and len(expect) == 2 and got == expect
 
 
+def t_cpu():
+    return run_cpu("cpu", True)
+
+
+def t_cpu_i():
+    return run_cpu("cpu_i", False)
+
+
+RTL_SOC = [rel("rtl", "common", "tsr_ram_dp.v"), rel("rtl", "soc", "tsr_uart_tx.v"),
+           rel("rtl", "soc", "tsr_soc.v")]
+DEMO_SOURCES = [rel("sw", "fw", "demo", "main.c"), rel("sw", "fw", "demo", "cube_scene.c"),
+                rel("sw", "common", "tsr_ring.c")]
+
+
+def t_soc():
+    d = tools.mkdir("soc")
+    mkfw.build(d, "fw", DEMO_SOURCES, stack_top="0x1800", arch="rv32i")  # 9K config: HAS_M = 0
+    nexp = 4
+    tools.run([REF, "scene", "cubeseq", str(nexp), os.path.join(d, "cmds.hex")], quiet=True)
+    tools.run([REF, "render", os.path.join(d, "cmds.hex"), os.path.join(d, "exp")], quiet=True)
+    ok, d = iverilog("soc", "tb_soc", RTL_COMMON + RTL_VIDEO + RTL_GPU + RTL_CPU + RTL_SOC
+                     + tb("tb_dvi_capture.v", "tb_soc.v"), defines={"NEXP": str(nexp)})
+    to_png(d, "soc_frame.txt", "soc_frame.png")
+    return ok
+
+
 TESTS = {"model": t_model, "tmds": t_tmds, "video": t_video, "raster": t_raster, "setup": t_setup,
-         "gpu": t_gpu, "gpu_sameclk": t_gpu_sameclk, "cpu": t_cpu}
+         "gpu": t_gpu, "gpu_sameclk": t_gpu_sameclk, "cpu": t_cpu, "cpu_i": t_cpu_i, "soc": t_soc}
 
 
 def main(argv):

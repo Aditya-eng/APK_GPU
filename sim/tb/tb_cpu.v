@@ -13,7 +13,10 @@ module tb_cpu;
     wire [3:0]  mem_wstrb;
     reg         mem_ready = 0;
     reg  [31:0] mem_rdata = 0;
-    tsr_rv32 u_cpu (.clk(clk), .rst(rst), .mem_valid(mem_valid), .mem_addr(mem_addr),
+`ifndef HAS_M
+`define HAS_M 1
+`endif
+    tsr_rv32 #(.HAS_M(`HAS_M)) u_cpu (.clk(clk), .rst(rst), .mem_valid(mem_valid), .mem_addr(mem_addr),
                     .mem_wdata(mem_wdata), .mem_wstrb(mem_wstrb), .mem_ready(mem_ready),
                     .mem_rdata(mem_rdata), .trap(trap));
 

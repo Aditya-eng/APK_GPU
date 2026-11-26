@@ -9,21 +9,22 @@ module tb_setup;
     reg [31:0] v0xy, v0zc, v1xy, v1zc, v2xy, v2zc, scx, scy;
     reg [7:0]  flags;
     wire busy, done, accepted, we;
-    wire [11:0] waddr;
+    wire [6:0]  wslot;
+    wire [4:0]  widx;
     wire [35:0] wdata;
-    tsr_setup #(.RT_W(320), .RT_H(240), .RAW(12)) dut (
+    tsr_setup #(.RT_W(320), .RT_H(240), .SW(7)) dut (
         .clk(clk), .rst(rst), .start(start), .v0xy(v0xy), .v0zc(v0zc), .v1xy(v1xy), .v1zc(v1zc),
-        .v2xy(v2xy), .v2zc(v2zc), .flags(flags), .scx(scx), .scy(scy), .wbase(12'd100),
-        .busy(busy), .done(done), .accepted(accepted), .we(we), .waddr(waddr), .wdata(wdata));
+        .v2xy(v2xy), .v2zc(v2zc), .flags(flags), .scx(scx), .scy(scy), .slot(7'd42),
+        .busy(busy), .done(done), .accepted(accepted), .we(we), .wslot(wslot), .widx(widx), .wdata(wdata));
 
     reg [35:0] got [0:19];
     reg [19:0] written;
     always @(posedge clk)
         if (we) begin
-            if (waddr < 100 || waddr >= 120) $display("ERROR write outside record: %0d", waddr);
+            if (wslot != 7'd42 || widx >= 20) $display("ERROR write outside record: slot %0d word %0d", wslot, widx);
             else begin
-                got[waddr - 100] <= wdata;
-                written[waddr - 100] <= 1'b1;
+                got[widx] <= wdata;
+                written[widx] <= 1'b1;
             end
         end
 

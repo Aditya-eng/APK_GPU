@@ -11,8 +11,10 @@ module tsr_gpu #(
     parameter MAX_TRIS = 64,
     parameter MAW = 16,
     parameter STRIP_PIX = RT_W << STRIP_LOG2,
-    parameter CAW = $clog2(2 * STRIP_PIX),
-    parameter RAW = $clog2(2 * MAX_TRIS * 20),
+    parameter OAW = $clog2(STRIP_PIX),
+    parameter CAW = OAW + 1,
+    parameter SW = $clog2(2 * MAX_TRIS),
+    parameter RAW = SW + 2,
     parameter TW = $clog2(MAX_TRIS + 1)
 ) (
     input  wire           clk_core,
@@ -40,7 +42,8 @@ module tsr_gpu #(
     reg           cp_enable;
     wire [MAW-1:0] rptr;
     wire [23:0]   fence;
-    reg  [31:0]   vblank_count, swap_count, underrun_count;
+    reg  [31:0]   swap_count;
+    reg  [15:0]   vblank_count, underrun_count;
     reg           overflow;
 
     // ------------------------------------------------------------------ frame state
@@ -48,8 +51,8 @@ module tsr_gpu #(
     reg [TW-1:0]  front_count, back_count;
     reg [15:0]    front_clear, back_clear;
     reg           back_ready;
-    reg [RAW-1:0] back_wptr;    // record address for the next accepted triangle
-    localparam [RAW-1:0] HALF = MAX_TRIS * 20;
+    reg [SW-1:0]  back_slot;    // store slot for the next accepted triangle
+    localparam [SW-1:0] HALF = MAX_TRIS;
 
     wire cp_busy, raster_busy, frame_begin, underrun, end_frame, tri_accepted;
     wire [15:0] cp_clear;
@@ -75,11 +78,8 @@ module tsr_gpu #(
             case (mmio_addr)
                 6'h00: mmio_rdata <= 32'h54535231;  // "TSR1"
                 6'h01: mmio_rdata <= {28'd0, overflow, raster_busy, back_ready, cp_busy};
-                6'h02: mmio_rdata <= ring_base;
-                6'h03: mmio_rdata <= ring_mask;
-                6'h04: mmio_rdata <= wptr;
+                // RING_BASE / RING_MASK / RING_WPTR / CTRL are write-only (reads return 0)
                 6'h05: mmio_rdata <= rptr;
-                6'h06: mmio_rdata <= {31'd0, cp_enable};
                 6'h07: mmio_rdata <= {8'd0, fence};
                 6'h08: mmio_rdata <= vblank_count;
                 6'h09: mmio_rdata <= swap_count;
@@ -98,18 +98,18 @@ module tsr_gpu #(
             back_count <= {TW{1'b0}};
             back_clear <= 16'd0;
             back_ready <= 1'b0;
-            back_wptr <= HALF;  // back half = 1 while front_sel = 0
-            vblank_count <= 32'd0;
+            back_slot <= HALF;  // back half = 1 while front_sel = 0
+            vblank_count <= 16'd0;
             swap_count <= 32'd0;
-            underrun_count <= 32'd0;
+            underrun_count <= 16'd0;
             overflow <= 1'b0;
         end else begin
-            if (underrun) underrun_count <= underrun_count + 32'd1;
+            if (underrun) underrun_count <= underrun_count + 16'd1;
             if (tri_accepted) begin
                 if (back_full) overflow <= 1'b1;
                 else begin
                     back_count <= back_count + 1'b1;
-                    back_wptr <= back_wptr + 5'd20;
+                    back_slot <= back_slot + 1'b1;
                 end
             end
             if (end_frame) begin
@@ -117,14 +117,14 @@ module tsr_gpu #(
                 back_clear <= cp_clear;
             end
             if (frame_begin) begin
-                vblank_count <= vblank_count + 32'd1;
+                vblank_count <= vblank_count + 16'd1;
                 if (back_ready) begin
                     front_sel <= ~front_sel;
                     front_count <= back_count;
                     front_clear <= back_clear;
                     back_count <= {TW{1'b0}};
                     back_ready <= 1'b0;
-                    back_wptr <= front_sel ? HALF : {RAW{1'b0}};  // the old front becomes back
+                    back_slot <= front_sel ? HALF : {SW{1'b0}};  // the old front becomes back
                     swap_count <= swap_count + 32'd1;
                 end
             end
@@ -135,7 +135,8 @@ module tsr_gpu #(
     wire        su_start, su_done, su_accepted, su_busy, su_we;
     wire [31:0] v0xy, v0zc, v1xy, v1zc, v2xy, v2zc, su_scx, su_scy;
     wire [7:0]  su_flags;
-    wire [RAW-1:0] su_waddr;
+    wire [SW-1:0] su_wslot;
+    wire [4:0]  su_widx;
     wire [35:0] su_wdata;
 
     tsr_cmdproc #(.RT_W(RT_W), .RT_H(RT_H), .MAW(MAW)) u_cp (
@@ -148,20 +149,21 @@ module tsr_gpu #(
         .end_frame(end_frame), .clear_color(cp_clear), .back_ready(back_ready),
         .fence(fence), .busy(cp_busy));
 
-    tsr_setup #(.RT_W(RT_W), .RT_H(RT_H), .RAW(RAW)) u_setup (
+    tsr_setup #(.RT_W(RT_W), .RT_H(RT_H), .SW(SW)) u_setup (
         .clk(clk_core), .rst(rst_core), .start(su_start),
         .v0xy(v0xy), .v0zc(v0zc), .v1xy(v1xy), .v1zc(v1zc), .v2xy(v2xy), .v2zc(v2zc),
-        .flags(su_flags), .scx(su_scx), .scy(su_scy), .wbase(back_wptr),
+        .flags(su_flags), .scx(su_scx), .scy(su_scy), .slot(back_slot),
         .busy(su_busy), .done(su_done), .accepted(su_accepted),
-        .we(su_we), .waddr(su_waddr), .wdata(su_wdata));
+        .we(su_we), .wslot(su_wslot), .widx(su_widx), .wdata(su_wdata));
 
     // ------------------------------------------------------------------ triangle store
     wire [RAW-1:0] rec_raddr;
     wire           rec_re;
-    wire [35:0]    rec_rdata;
-    tsr_ram_sdp #(.W(36), .DEPTH(2 * MAX_TRIS * 20)) u_store (
-        .wclk(clk_core), .we(su_we && !back_full), .waddr(su_waddr), .wdata(su_wdata),
-        .rclk(clk_core), .re(rec_re), .raddr(rec_raddr), .rdata(rec_rdata));
+    wire [35:0]    rec_q0, rec_q1, rec_q2, rec_q3, rec_q4;
+    tsr_store #(.MAX_TRIS(MAX_TRIS)) u_store (
+        .clk(clk_core), .we(su_we && !back_full), .wslot(su_wslot), .widx(su_widx),
+        .wdata(su_wdata), .re(rec_re), .raddr(rec_raddr),
+        .q0(rec_q0), .q1(rec_q1), .q2(rec_q2), .q3(rec_q3), .q4(rec_q4));
 
     // ------------------------------------------------------------------ rasterizer
     wire strip_done_pix, frame_start_pix, strip_done_core, frame_start_core;
@@ -172,17 +174,25 @@ module tsr_gpu #(
         .clk(clk_core), .rst(rst_core),
         .frame_start(frame_start_core), .strip_done(strip_done_core), .frame_begin(frame_begin),
         .front_count(front_count), .front_clear(front_clear), .front_sel(front_sel),
-        .rec_raddr(rec_raddr), .rec_re(rec_re), .rec_rdata(rec_rdata),
+        .rec_raddr(rec_raddr), .rec_re(rec_re),
+        .rec_q0(rec_q0), .rec_q1(rec_q1), .rec_q2(rec_q2), .rec_q3(rec_q3), .rec_q4(rec_q4),
         .col_we(col_we), .col_waddr(col_waddr), .col_wdata(col_wdata),
         .busy(raster_busy), .underrun(underrun));
 
     // ------------------------------------------------------------------ strip buffers + scanout
+    // two strip banks (one RAM each keeps block-RAM read muxing to a minimum)
     wire [CAW-1:0] buf_raddr;
     wire           buf_re;
-    wire [15:0]    buf_rdata;
-    tsr_ram_sdp #(.W(16), .DEPTH(2 * STRIP_PIX)) u_strips (
-        .wclk(clk_core), .we(col_we), .waddr(col_waddr), .wdata(col_wdata),
-        .rclk(clk_pix), .re(buf_re), .raddr(buf_raddr), .rdata(buf_rdata));
+    wire [15:0]    bank_q0, bank_q1, buf_rdata;
+    reg            rbank;
+    always @(posedge clk_pix) if (buf_re) rbank <= buf_raddr[CAW-1];
+    assign buf_rdata = rbank ? bank_q1 : bank_q0;
+    tsr_ram_sdp #(.W(16), .DEPTH(STRIP_PIX)) u_bank0 (
+        .wclk(clk_core), .we(col_we && !col_waddr[CAW-1]), .waddr(col_waddr[OAW-1:0]), .wdata(col_wdata),
+        .rclk(clk_pix), .re(buf_re && !buf_raddr[CAW-1]), .raddr(buf_raddr[OAW-1:0]), .rdata(bank_q0));
+    tsr_ram_sdp #(.W(16), .DEPTH(STRIP_PIX)) u_bank1 (
+        .wclk(clk_core), .we(col_we && col_waddr[CAW-1]), .waddr(col_waddr[OAW-1:0]), .wdata(col_wdata),
+        .rclk(clk_pix), .re(buf_re && buf_raddr[CAW-1]), .raddr(buf_raddr[OAW-1:0]), .rdata(bank_q1));
 
     wire [7:0] r, g, b;
     wire de, hs, vs;

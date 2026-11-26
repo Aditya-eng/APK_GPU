@@ -4,6 +4,11 @@
  * and modelled per the ISA spec (incl. /0 and overflow) on the host. */
 #include <stdint.h>
 
+/* RV32I-only cores (HAS_M = 0): skip the M instructions; the host build gets -DSKIP_M. */
+#if defined(__riscv) && !defined(__riscv_mul)
+#define SKIP_M
+#endif
+
 #ifdef __riscv
 #include "tessera.h"
 #define OUT_HEX(v) uart_puthex(v)
@@ -15,14 +20,17 @@
 #endif
 
 static uint32_t h = 2166136261u;
-static void mix(uint32_t v) { h = (h ^ v) * 16777619u; }
+/* multiply-free mixing so RV32I builds (soft multiply) run as fast as RV32IM */
+static void mix(uint32_t v) { h = (((h << 7) | (h >> 25)) ^ v) + 0x9E3779B9u; }
 static uint32_t lcg = 12345u;
 static uint32_t rnd(void) {
-    lcg = lcg * 1103515245u + 12345u;
-    return lcg ^ (lcg >> 15);
+    lcg ^= lcg << 13; lcg ^= lcg >> 17; lcg ^= lcg << 5;  /* xorshift: no multiply */
+    return lcg;
 }
 
-#ifdef __riscv
+#ifdef SKIP_M
+/* not used */
+#elif defined(__riscv)
 #define RV_OP(name, insn)                                                     \
     static uint32_t name(uint32_t a, uint32_t b) {                            \
         uint32_t r;                                                           \
@@ -80,7 +88,13 @@ typedef uint32_t (*binop)(uint32_t, uint32_t);
 static uint32_t op_add(uint32_t a, uint32_t b) { return a + b; }
 static uint32_t op_xor(uint32_t a, uint32_t b) { return a ^ b; }
 static uint32_t op_shl(uint32_t a, uint32_t b) { return a << (b & 31); }
+#ifdef SKIP_M
+static uint32_t op_sub(uint32_t a, uint32_t b) { return a - b; }
+static uint32_t op_or(uint32_t a, uint32_t b) { return a | b; }
+static const binop ops[] = {op_add, op_xor, op_shl, op_sub, op_or};
+#else
 static const binop ops[] = {op_add, op_xor, op_shl, rv_mulhu, rv_divu};
+#endif
 
 static uint32_t classify(uint32_t v) {  /* dense switch -> jump table */
     switch (v & 7u) {
@@ -110,10 +124,18 @@ int main(void) {
     }
     section("alu=");
     /* RV32M including division corner cases */
+#ifndef SKIP_M
     for (uint32_t i = 0; i < 300; i++) {
         const uint32_t a = pick(i), b = pick(i + 2);
         mix(rv_mul(a, b)); mix(rv_mulh(a, b)); mix(rv_mulhsu(a, b)); mix(rv_mulhu(a, b));
         mix(rv_div(a, b)); mix(rv_divu(a, b)); mix(rv_rem(a, b)); mix(rv_remu(a, b));
+    }
+#endif
+    /* C multiply/divide: hardware M or libgcc soft routines on RV32I */
+    for (uint32_t i = 0; i < 100; i++) {
+        const uint32_t a = pick(i), b = pick(i + 5) | 1u;
+        mix(a * b); mix(a / b); mix(a % b);
+        mix((uint32_t)((int32_t)a / (int32_t)((b | 0x10u) & 0x7FFFFFFFu)));  /* never INT_MIN/-1 */ mix((uint32_t)((int64_t)(int32_t)a * (int32_t)b >> 17));
     }
     section("muldiv=");
     /* byte / halfword / word memory access, signed and unsigned */

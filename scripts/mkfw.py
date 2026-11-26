@@ -14,7 +14,7 @@ import tools  # noqa: E402
 RAM_BYTES = 8192
 
 
-def build(out_dir, name, sources, stack_top=None, quiet=False):
+def build(out_dir, name, sources, stack_top=None, quiet=False, arch="rv32im"):
     """Paths are passed relative to the repo root: the Vitis GCC driver does not
     cope with spaces in absolute paths (e.g. a user name with a space)."""
     root = tools.ROOT
@@ -23,7 +23,7 @@ def build(out_dir, name, sources, stack_top=None, quiet=False):
     srcs = [os.path.relpath(os.path.abspath(s), root) for s in sources]
     elf = os.path.join(out_dir, name + ".elf")
     binf = os.path.join(out_dir, name + ".bin")
-    cmd = [tools.RV_PREFIX + "gcc" + tools.EXE] + tools.RV_ARCH + [
+    cmd = [tools.RV_PREFIX + "gcc" + tools.EXE, "-march=" + arch, "-mabi=ilp32"] + [
         "-Os", "-g0", "-ffreestanding", "-nostdlib", "-nostartfiles", "-fno-builtin",
         "-Wall", "-Wextra", "-ffunction-sections", "-fdata-sections",
         "-Isw/common", "-Isw/fw/demo", "-T", "sw/common/link.ld", "-Wl,--gc-sections",

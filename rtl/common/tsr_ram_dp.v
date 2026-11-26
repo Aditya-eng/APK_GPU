@@ -26,10 +26,12 @@ module tsr_ram_dp #(
         if (INIT != "") $readmemh(INIT, mem);
         else for (i = 0; i < DEPTH; i = i + 1) mem[i] = {W{1'b0}};
     end
+    // "no change" on port A: a write does not update douta. Read-first semantics
+    // would not map to Gowin BSRAM (Yosys falls back to ~3.8k LUTs of LUT-RAM).
     always @(posedge clka)
         if (ena) begin
             if (wea) mem[addra] <= dina;
-            douta <= mem[addra];
+            else douta <= mem[addra];
         end
     always @(posedge clkb)
         if (enb) doutb <= mem[addrb];

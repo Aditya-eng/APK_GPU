@@ -19,8 +19,9 @@ module tsr_divider #(
     reg [DW-1:0] d;
     reg [6:0]    cnt;
     wire [DW+1:0] trial = {rem, q[NW-1]};
-    wire          ge = trial >= {2'b00, d};
-    wire [DW+1:0] diff = trial - {2'b00, d};
+    wire [DW+2:0] tdiff = {1'b0, trial} - {3'b000, d};  // one subtractor: borrow = compare
+    wire          ge = ~tdiff[DW+2];
+    wire [DW+1:0] diff = tdiff[DW+1:0];
 
     always @(posedge clk) begin
         done <= 1'b0;

@@ -100,7 +100,7 @@ deadline.
 | colour buffer | RGB565 | |
 | Z buffer | u16 | cleared to 0xFFFF every strip |
 
-### Why modulo-2^34 attributes are safe
+### Why modulo-2^k attributes are safe
 
 The attribute value at a *covered* pixel centre is a convex combination of the
 vertex values plus a tiny gradient-truncation error, so it always lies in
@@ -109,8 +109,12 @@ ever *adds* constants (`P += gx`, `Prow += gy`) and multiplies by integers,
 computing everything modulo 2^34 yields exactly the true value at covered
 pixels, no matter how large intermediate values become at uncovered bbox
 corners of sliver triangles. This keeps the datapath narrow without any
-gradient clamping. Edge values are **not** treated this way — their sign is
-needed at every visited pixel — so they carry full 36-bit range.
+gradient clamping. The same argument lets the rasterizer keep the three colour
+accumulators modulo 2^26 (a covered colour lies in `(−2^17, 2^24)`; the model's
+self-test measures the worst interpolation error at 0.05 of one 8-bit step), so
+the image is bit-identical to the model's modulo-2^34 arithmetic. Edge values
+are **not** treated this way — their sign is needed at every visited pixel — so
+they carry full 36-bit range.
 
 ---
 
@@ -150,9 +154,10 @@ for each attribute p in (z, r8, g8, b8):
 
 `v0` is never swapped, so it is the provoking vertex for flat shading.
 
-The RTL uses one signed 18×18 multiplier (time-multiplexed; `gx·(cx−x0)` mod
-2^38 is formed from three 17-bit chunks of `gx`) and one 56-iteration restoring
-divider. A triangle takes ≈ 520 core cycles to set up.
+The RTL uses one signed 18×18 multiplier feeding a 40-bit accumulator
+(time-multiplexed; the fill-rule bias is one more MAC operation and
+`gx·(cx−x0)` mod 2^38 is formed from three 17-bit chunks of `gx`) and one
+54-iteration restoring divider. A Gouraud triangle takes ≤ 545 core cycles.
 
 ---
 
@@ -226,21 +231,29 @@ sticky `TRI_OVERFLOW` status bit.
 
 ---
 
+### Triangle store organisation
+
+A record is 20 words of 36 bits. Word `w` of the record in slot `s` lives in
+memory `w mod 5` at row `{s, w div 5}`: five 512×36 block RAMs (one each on the
+9K) read in parallel, so a record arrives in four clocks and no block-RAM read
+multiplexer is needed. Slots `0..MAX_TRIS-1` and `MAX_TRIS..2·MAX_TRIS-1` are
+the two frame buffers.
+
 ## 7. MMIO registers (host view, GPU base)
 
 | Offset | Name | Access | Description |
 |---|---|---|---|
 | 0x00 | `ID` | R | `0x54535231` ("TSR1") |
 | 0x04 | `STATUS` | R | `[0]` CP busy, `[1]` back frame queued (waiting for swap), `[2]` raster busy, `[3]` TRI_OVERFLOW (sticky) |
-| 0x08 | `RING_BASE` | RW | ring start, word address in shared RAM |
-| 0x0C | `RING_MASK` | RW | ring size in words − 1 (power of two) |
-| 0x10 | `RING_WPTR` | RW | host write offset (words) |
+| 0x08 | `RING_BASE` | W | ring start, word address in shared RAM |
+| 0x0C | `RING_MASK` | W | ring size in words − 1 (power of two) |
+| 0x10 | `RING_WPTR` | W | host write offset (words) |
 | 0x14 | `RING_RPTR` | R | CP read offset (words) |
-| 0x18 | `CTRL` | RW | `[0]` CP enable |
+| 0x18 | `CTRL` | W | `[0]` CP enable |
 | 0x1C | `FENCE` | R | last fence value |
-| 0x20 | `VBLANK_COUNT` | R | vertical blanks seen |
+| 0x20 | `VBLANK_COUNT` | R | vertical blanks seen (16 bit) |
 | 0x24 | `SWAP_COUNT` | R | frames presented |
-| 0x28 | `UNDERRUN_COUNT` | R | strips that missed their deadline |
+| 0x28 | `UNDERRUN_COUNT` | R | strips that missed their deadline (16 bit) |
 | 0x2C | `FRONT_TRIS` | R | triangles in the displayed frame |
 
 ---
@@ -257,9 +270,13 @@ sticky `TRI_OVERFLOW` status bit.
 | `0x2000_000C` | `CYCLES` (R, free-running core-clock counter) |
 | `0x2000_0010` | `SIM_EXIT` (W, ends simulation; ignored in hardware) |
 
-The CPU is Tessera's own RV32IM core (`rtl/cpu/tsr_rv32.v`): multi-cycle,
-iterative multiply/divide, no CSRs or interrupts. Firmware is C compiled with
-`riscv64-unknown-elf-gcc -march=rv32im -mabi=ilp32`.
+The CPU is Tessera's own RISC-V core (`rtl/cpu/tsr_rv32.v`): multi-cycle,
+serial shifter, synchronous-read register file, no CSRs or interrupts.
+`HAS_M = 1` adds the iterative RV32M unit (36 clocks per mul/div). The 9K build
+uses `HAS_M = 0` (RV32I) to fit the LUT budget; its firmware is compiled with
+`-march=rv32i` and libgcc supplies multiply/divide, which is plenty for
+transforming 8 vertices a frame. Measured CPI on the differential test: 5.8
+(RV32I build) / 8.0 (RV32IM build, divide-heavy).
 
 ---
 
@@ -282,12 +299,12 @@ iterative multiply/divide, no CSRs or interrupts. Firmware is C compiled with
 
 | Memory | Geometry | 18 Kbit blocks |
 |---|---|---|
-| Colour strips (×2) | 5120 × 16 | 5 |
-| Z strip | 2560 × 16 | 3 (2.5) |
-| Triangle store (2 × 64 records × 20 words) | 2560 × 36 | 5 |
-| CPU RAM 8 KB (4 byte lanes) | 4 × 2048 × 8 | 4 |
-| CPU register file | 32 × 32 | 0–1 (LUT RAM or BSRAM) |
-| **Total** | | **≈ 18 of 26** |
+| Colour strips (2 banks) | 2 × 2560 × 16 | 6 |
+| Z strip | 2560 × 16 | 3 |
+| Triangle store (2 × 64 records × 20 words) | 5 × 512 × 36 | 5 |
+| CPU RAM 8 KB (4 byte lanes, no-change port A) | 4 × 2048 × 8 | 4 |
+| CPU register file | 32 × 32 | LUT RAM |
+| **Total (Yosys)** | | **22 of 26** |
 
 ---
 

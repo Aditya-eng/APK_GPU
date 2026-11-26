@@ -9,7 +9,8 @@
 // mem_wstrb == 0 means read, and read data is valid with mem_ready.
 `default_nettype none
 module tsr_rv32 #(
-    parameter [31:0] RESET_PC = 32'h0000_0000
+    parameter [31:0] RESET_PC = 32'h0000_0000,
+    parameter HAS_M = 1  // 0: RV32I only (M opcodes trap); saves ~900 LUTs on the 9K
 ) (
     input  wire        clk,
     input  wire        rst,
@@ -21,7 +22,8 @@ module tsr_rv32 #(
     input  wire [31:0] mem_rdata,
     output reg         trap
 );
-    localparam S_FETCH = 3'd0, S_RS1 = 3'd1, S_EXEC = 3'd2, S_MEM = 3'd3, S_MD = 3'd4, S_TRAP = 3'd5;
+    localparam S_FETCH = 3'd0, S_RS1 = 3'd1, S_EXEC = 3'd2, S_MEM = 3'd3, S_MD = 3'd4, S_TRAP = 3'd5,
+               S_SHIFT = 3'd6;
     reg [2:0]  st;
     reg [31:0] pc, ir, rs1v;
 
@@ -62,47 +64,44 @@ module tsr_rv32 #(
     // ------------------------------------------------------------ ALU
     wire        is_imm = (opc == OP_IMM);
     wire [31:0] opb = is_imm ? imm_i : rs2v;
-    wire        sub = (opc == OP_OP) && f7[5];
-    wire [31:0] sum = sub ? rs1v - opb : rs1v + opb;
-    wire        lt  = $signed(rs1v) < $signed(opb);
-    wire        ltu = rs1v < opb;
-    function [31:0] rev(input [31:0] v);
-        integer k;
-        for (k = 0; k < 32; k = k + 1) rev[k] = v[31-k];
-    endfunction
-    wire [4:0]  shamt = opb[4:0];
-    wire        sh_left = (f3 == 3'b001);
+    // One adder serves ADD/SUB, SLT(U)(I) and all branch comparisons.
+    wire        use_sub = (opc == OP_BR) || (f3 == 3'b010) || (f3 == 3'b011) ||
+                          ((opc == OP_OP) && f7[5]);
+    wire [32:0] addsub = {1'b0, rs1v} + {1'b0, use_sub ? ~opb : opb} + {32'd0, use_sub};
+    wire [31:0] sum = addsub[31:0];
+    wire        ltu = ~addsub[32];                                   // borrow
+    wire        lt  = (rs1v[31] ^ opb[31]) ? rs1v[31] : addsub[31];
+    wire        eq  = (addsub[31:0] == 32'd0);
+    // Shifts are serial (1 bit per clock in S_SHIFT, operating in place on rs1v):
+    // far smaller than a 32-bit barrel shifter on a LUT4 FPGA.
+    wire        is_shift = (f3 == 3'b001) || (f3 == 3'b101);
+    wire        sh_left  = (f3 == 3'b001);
     wire        sh_arith = f7[5];
-    wire [31:0] sh_in = sh_left ? rev(rs1v) : rs1v;
-    wire signed [32:0] sh_ext = {sh_arith & ~sh_left & rs1v[31], sh_in};
-    wire [32:0] sh_out = sh_ext >>> shamt;
-    wire [31:0] sh_res = sh_left ? rev(sh_out[31:0]) : sh_out[31:0];
+    reg  [4:0]  sh_cnt;
     reg  [31:0] alu;
     always @(*) begin
         case (f3)
             3'b000: alu = sum;
-            3'b001: alu = sh_res;
             3'b010: alu = {31'd0, lt};
             3'b011: alu = {31'd0, ltu};
             3'b100: alu = rs1v ^ opb;
-            3'b101: alu = sh_res;
             3'b110: alu = rs1v | opb;
-            default: alu = rs1v & opb;
+            default: alu = rs1v & opb;  // 3'b111 (shifts go through S_SHIFT)
         endcase
     end
     wire op_legal = (f7 == 7'b0000000) || (f7 == 7'b0100000 && (f3 == 3'b000 || f3 == 3'b101));
     wire imm_legal = (f3 != 3'b001 && f3 != 3'b101) || f7 == 7'b0000000 || (f3 == 3'b101 && f7 == 7'b0100000);
     wire is_mul = (opc == OP_OP) && (f7 == 7'b0000001);
 
-    reg br_take;
+    reg br_take;  // branches compare rs1 with rs2 (opb == rs2v for OP_BR)
     always @(*) begin
         case (f3)
-            3'b000: br_take = (rs1v == rs2v);
-            3'b001: br_take = (rs1v != rs2v);
-            3'b100: br_take = $signed(rs1v) < $signed(rs2v);
-            3'b101: br_take = $signed(rs1v) >= $signed(rs2v);
-            3'b110: br_take = rs1v < rs2v;
-            default: br_take = rs1v >= rs2v;  // 3'b111 (010/011 rejected as illegal)
+            3'b000: br_take = eq;
+            3'b001: br_take = ~eq;
+            3'b100: br_take = lt;
+            3'b101: br_take = ~lt;
+            3'b110: br_take = ltu;
+            default: br_take = ~ltu;  // 3'b111 (010/011 rejected as illegal)
         endcase
     end
 
@@ -110,8 +109,16 @@ module tsr_rv32 #(
     reg  md_start;
     wire md_busy, md_done;
     wire [31:0] md_result;
-    tsr_rv32_muldiv u_md (.clk(clk), .rst(rst), .start(md_start), .funct3(f3), .a(rs1v), .b(rs2v),
-                          .busy(md_busy), .done(md_done), .result(md_result));
+    generate
+        if (HAS_M) begin : g_m
+            tsr_rv32_muldiv u_md (.clk(clk), .rst(rst), .start(md_start), .funct3(f3), .a(rs1v),
+                                  .b(rs2v), .busy(md_busy), .done(md_done), .result(md_result));
+        end else begin : g_no_m
+            assign md_busy = 1'b0;
+            assign md_done = 1'b0;
+            assign md_result = 32'd0;
+        end
+    endgenerate
 
     // ------------------------------------------------------------ load/store
     wire [31:0] ls_addr = rs1v + ((opc == OP_ST) ? imm_s : imm_i);
@@ -129,6 +136,8 @@ module tsr_rv32 #(
     end
 
     wire [31:0] pc4 = pc + 32'd4;
+    // one PC-relative adder for JAL, branches and AUIPC
+    wire [31:0] pc_rel = pc + ((opc == OP_JAL) ? imm_j : (opc == OP_BR) ? imm_b : imm_u);
 
     task fetch(input [31:0] npc);
         begin
@@ -170,16 +179,18 @@ module tsr_rv32 #(
                 S_EXEC: begin
                     case (opc)
                         OP_LUI:   begin wb(imm_u); fetch(pc4); end
-                        OP_AUIPC: begin wb(pc + imm_u); fetch(pc4); end
-                        OP_JAL:   begin wb(pc4); fetch(pc + imm_j); end
-                        OP_JALR:  if (f3 == 3'b000) begin wb(pc4); fetch((rs1v + imm_i) & ~32'd1); end
+                        OP_AUIPC: begin wb(pc_rel); fetch(pc4); end
+                        OP_JAL:   begin wb(pc4); fetch(pc_rel); end
+                        OP_JALR:  if (f3 == 3'b000) begin wb(pc4); fetch(ls_addr & ~32'd1); end
                                   else begin trap <= 1'b1; st <= S_TRAP; end
                         OP_BR:    if (f3 == 3'b010 || f3 == 3'b011) begin trap <= 1'b1; st <= S_TRAP; end
-                                  else fetch(br_take ? pc + imm_b : pc4);
-                        OP_IMM:   if (imm_legal) begin wb(alu); fetch(pc4); end
-                                  else begin trap <= 1'b1; st <= S_TRAP; end
+                                  else fetch(br_take ? pc_rel : pc4);
+                        OP_IMM:   if (!imm_legal) begin trap <= 1'b1; st <= S_TRAP; end
+                                  else if (is_shift) begin sh_cnt <= opb[4:0]; st <= S_SHIFT; end
+                                  else begin wb(alu); fetch(pc4); end
                         OP_OP: begin
-                            if (is_mul) begin md_start <= 1'b1; st <= S_MD; end
+                            if (is_mul && HAS_M) begin md_start <= 1'b1; st <= S_MD; end
+                            else if (op_legal && is_shift) begin sh_cnt <= opb[4:0]; st <= S_SHIFT; end
                             else if (op_legal) begin wb(alu); fetch(pc4); end
                             else begin trap <= 1'b1; st <= S_TRAP; end
                         end
@@ -221,6 +232,15 @@ module tsr_rv32 #(
                 S_MEM: if (mem_ready) begin
                     if (mem_wstrb == 4'd0) wb(ld_val);
                     fetch(pc4);
+                end
+                S_SHIFT: begin
+                    if (sh_cnt == 5'd0) begin
+                        wb(rs1v);
+                        fetch(pc4);
+                    end else begin
+                        rs1v <= sh_left ? {rs1v[30:0], 1'b0} : {sh_arith & rs1v[31], rs1v[31:1]};
+                        sh_cnt <= sh_cnt - 5'd1;
+                    end
                 end
                 S_MD: if (md_done) begin
                     wb(md_result);

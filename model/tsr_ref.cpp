@@ -179,6 +179,8 @@ static int cmd_scene(const char* name, int frames, const char* out) {
     else if (!std::strcmp(name, "grid")) scene_mesh(frames, false, 99);
     else if (!std::strcmp(name, "ties")) scene_mesh(frames, true, 5);
     else if (!std::strcmp(name, "cube")) scene_cube(frames);
+    else if (!std::strcmp(name, "cubeseq"))  // exactly what the demo firmware emits
+        for (int f = 0; f < frames; f++) cube_scene_frame(uint32_t(f));
     else { std::fprintf(stderr, "unknown scene %s\n", name); return 2; }
     return write_hex32(out, w) ? 0 : 1;
 }

@@ -18,22 +18,34 @@ module tb_raster;
     reg [15:0] front_clear = 0;
     reg        front_sel = 0;
     wire frame_begin, rec_re, col_we, busy, underrun;
-    wire [11:0] rec_raddr;
-    wire [35:0] rec_rdata;
+    wire [8:0]  rec_raddr;
+    wire [35:0] rq0, rq1, rq2, rq3, rq4;
     wire [12:0] col_waddr;
     wire [15:0] col_wdata, unused_rd;
 
-    tsr_ram_sdp #(.W(36), .DEPTH(2 * MAX_TRIS * REC)) u_store (
-        .wclk(clk), .we(1'b0), .waddr(12'd0), .wdata(36'd0),
-        .rclk(clk), .re(rec_re), .raddr(rec_raddr), .rdata(rec_rdata));
-    tsr_ram_sdp #(.W(16), .DEPTH(2 * STRIP_PIX)) u_col (
+    tsr_store #(.MAX_TRIS(MAX_TRIS)) u_store (
+        .clk(clk), .we(1'b0), .wslot(7'd0), .widx(5'd0), .wdata(36'd0),
+        .re(rec_re), .raddr(rec_raddr), .q0(rq0), .q1(rq1), .q2(rq2), .q3(rq3), .q4(rq4));
+    task store_word(input integer slot, input integer w, input [35:0] v);
+        begin
+            case (w % 5)
+                0: u_store.g_mem[0].u_ram.mem[slot * 4 + w / 5] = v;
+                1: u_store.g_mem[1].u_ram.mem[slot * 4 + w / 5] = v;
+                2: u_store.g_mem[2].u_ram.mem[slot * 4 + w / 5] = v;
+                3: u_store.g_mem[3].u_ram.mem[slot * 4 + w / 5] = v;
+                default: u_store.g_mem[4].u_ram.mem[slot * 4 + w / 5] = v;
+            endcase
+        end
+    endtask
+    tsr_ram_sdp #(.W(16), .DEPTH(8192)) u_col (
         .wclk(clk), .we(col_we), .waddr(col_waddr), .wdata(col_wdata),
         .rclk(clk), .re(1'b0), .raddr(13'd0), .rdata(unused_rd));
 
     tsr_raster #(.RT_W(RT_W), .RT_H(RT_H), .STRIP_LOG2(STRIP_LOG2), .MAX_TRIS(MAX_TRIS)) dut (
         .clk(clk), .rst(rst), .frame_start(frame_start), .strip_done(strip_done),
         .frame_begin(frame_begin), .front_count(front_count), .front_clear(front_clear),
-        .front_sel(front_sel), .rec_raddr(rec_raddr), .rec_re(rec_re), .rec_rdata(rec_rdata),
+        .front_sel(front_sel), .rec_raddr(rec_raddr), .rec_re(rec_re),
+        .rec_q0(rq0), .rec_q1(rq1), .rec_q2(rq2), .rec_q3(rq3), .rec_q4(rq4),
         .col_we(col_we), .col_waddr(col_waddr), .col_wdata(col_wdata), .busy(busy),
         .underrun(underrun));
 
@@ -58,7 +70,7 @@ module tb_raster;
             front_count = recbuf[0][6:0];
             front_clear = recbuf[1][15:0];
             for (i = 0; i < MAX_TRIS * REC; i = i + 1)
-                u_store.mem[(front_sel ? MAX_TRIS * REC : 0) + i] = recbuf[2 + i];
+                store_word((front_sel ? MAX_TRIS : 0) + i / REC, i % REC, recbuf[2 + i]);
             frame_err = 0;
             @(posedge clk); #1 frame_start = 1;
             @(posedge clk); #1 frame_start = 0;
@@ -72,11 +84,11 @@ module tb_raster;
                 // compare strip k (bank k&1)
                 for (y = 0; y < 8; y = y + 1)
                     for (x = 0; x < RT_W; x = x + 1)
-                        if (u_col.mem[(k[0] ? STRIP_PIX : 0) + y * RT_W + x] !== expimg[(k * 8 + y) * RT_W + x]) begin
+                        if (u_col.mem[{k[0], 12'd0} + y * RT_W + x] !== expimg[(k * 8 + y) * RT_W + x]) begin
                             frame_err = frame_err + 1;
                             if (errors + frame_err < 10)
                                 $display("ERROR %0s strip %0d pixel (%0d,%0d): got %04x exp %04x", imgf, k,
-                                         x, k * 8 + y, u_col.mem[(k[0] ? STRIP_PIX : 0) + y * RT_W + x],
+                                         x, k * 8 + y, u_col.mem[{k[0], 12'd0} + y * RT_W + x],
                                          expimg[(k * 8 + y) * RT_W + x]);
                         end
                 @(posedge clk); #1 strip_done = 1;

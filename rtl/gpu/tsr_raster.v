@@ -20,9 +20,10 @@ module tsr_raster #(
     parameter MAX_TRIS = 64,
     parameter STRIP_PIX = RT_W << STRIP_LOG2,
     parameter NSTRIPS = RT_H >> STRIP_LOG2,
-    parameter CAW = $clog2(2 * STRIP_PIX),
     parameter ZAW = $clog2(STRIP_PIX),
-    parameter RAW = $clog2(2 * MAX_TRIS * 20),
+    parameter CAW = ZAW + 1,                 // colour address: {bank, offset}
+    parameter SW = $clog2(2 * MAX_TRIS),     // triangle-store slot width
+    parameter RAW = SW + 2,                  // store row address: {slot, row}
     parameter TW = $clog2(MAX_TRIS + 1)
 ) (
     input  wire           clk,
@@ -35,15 +36,14 @@ module tsr_raster #(
     input  wire           front_sel,
     output wire [RAW-1:0] rec_raddr,
     output wire           rec_re,
-    input  wire [35:0]    rec_rdata,
+    input  wire [35:0]    rec_q0, rec_q1, rec_q2, rec_q3, rec_q4,  // words 5j+0..5j+4
     output reg            col_we,
     output reg  [CAW-1:0] col_waddr,
     output reg  [15:0]    col_wdata,
     output wire           busy,
     output reg            underrun
 );
-    localparam [CAW-1:0] BANK1 = STRIP_PIX;
-    localparam [RAW-1:0] FRONT1 = MAX_TRIS * 20;
+    localparam [SW-1:0] FRONT1 = MAX_TRIS;
 
     localparam S_IDLE = 4'd0, S_FBEGIN = 4'd1, S_FLATCH = 4'd2, S_CLEAR = 4'd3, S_TRI = 4'd4,
                S_FETCH = 4'd5, S_START = 4'd6, S_WALK = 4'd7, S_NEXT = 4'd8, S_DRAIN = 4'd9,
@@ -58,7 +58,7 @@ module tsr_raster #(
     reg [15:0]   clear_col;
     reg          bank;       // colour bank of strip n
     reg [11:0]   y0, y1;     // rows of strip n
-    reg [RAW-1:0] tri_base, tri_addr;
+    reg [SW-1:0] tri_base, tri_slot;
     reg [TW-1:0] t;
 
     wire strip_ok = frame_valid && (n < NSTRIPS) && (n < 6'd2 || disp_done >= n - 6'd1);
@@ -69,18 +69,23 @@ module tsr_raster #(
     reg [7:0]  flags;
     reg signed [35:0] E0, E1, E2, Er0, Er1, Er2;          // current pixel / row start
     reg signed [16:0] Bx0, Bx1, Bx2, By0, By1, By2;
-    reg [33:0] P0, P1, P2, P3, Pr0, Pr1, Pr2, Pr3;        // z, r, g, b  (mod 2^34)
-    reg [33:0] gx0, gx1, gx2, gx3, gy0, gy1, gy2, gy3;
+    // z is kept modulo 2^34; r, g, b only modulo 2^26: a colour at a covered pixel
+    // lies in (-2^17, 2^24), so the low 26 bits already give the exact value the
+    // model computes modulo 2^34 (architecture.md section 3).
+    reg [33:0] P0, Pr0, gx0, gy0;
+    reg [25:0] P1, P2, P3, Pr1, Pr2, Pr3;
+    reg [25:0] gx1, gx2, gx3, gy1, gy2, gy3;
 
-    wire signed [35:0] dEx0 = -($signed({By0, 4'b0})), dEx1 = -($signed({By1, 4'b0})), dEx2 = -($signed({By2, 4'b0}));
+    // dEx = -16*By is applied as a subtraction; dEy = 16*Bx
+    wire signed [35:0] sBy0 = $signed({By0, 4'b0}), sBy1 = $signed({By1, 4'b0}), sBy2 = $signed({By2, 4'b0});
     wire signed [35:0] dEy0 = $signed({Bx0, 4'b0}), dEy1 = $signed({Bx1, 4'b0}), dEy2 = $signed({Bx2, 4'b0});
 
     // ---------------------------------------------------------------- record fetch
-    reg [4:0] fetch_i, recv_i;
+    reg [1:0] fetch_j, recv_j;
     reg       recv_v;
-    assign rec_raddr = tri_addr + fetch_i;
+    assign rec_raddr = {tri_slot, fetch_j};
     assign rec_re = (state == S_FETCH);
-    wire [11:0] w_ymin = rec_rdata[11:0], w_ymax = rec_rdata[23:12];
+    wire [11:0] w_ymin = rec_q0[11:0], w_ymax = rec_q0[23:12];
 
     // ---------------------------------------------------------------- strip-start multiplier
     reg [3:0]  mop;            // op being issued 0..10
@@ -98,16 +103,31 @@ module tsr_raster #(
             4'd3: mb = {1'b0, gy0[16:0]};
             4'd4: mb = {1'b0, gy0[33:17]};
             4'd5: mb = {1'b0, gy1[16:0]};
-            4'd6: mb = {1'b0, gy1[33:17]};
+            4'd6: mb = {9'd0, gy1[25:17]};
             4'd7: mb = {1'b0, gy2[16:0]};
-            4'd8: mb = {1'b0, gy2[33:17]};
+            4'd8: mb = {9'd0, gy2[25:17]};
             4'd9: mb = {1'b0, gy3[16:0]};
-            default: mb = {1'b0, gy3[33:17]};
+            default: mb = {9'd0, gy3[25:17]};
         endcase
     end
     wire [33:0] m2_lo = m2_p[33:0];
     wire [33:0] m2_hi = {m2_p[16:0], 17'd0};
     wire signed [35:0] m2_e = $signed({m2_p[31:0], 4'b0});
+    // one adder for all strip-start accumulations: Er += dy*16*Bx, Pr += dy*gy (lo, hi<<17)
+    reg [35:0] st_acc;
+    always @(*) begin
+        case (m2_tag)
+            4'd0: st_acc = Er0;
+            4'd1: st_acc = Er1;
+            4'd2: st_acc = Er2;
+            4'd3, 4'd4: st_acc = {2'b00, Pr0};
+            4'd5, 4'd6: st_acc = {10'd0, Pr1};
+            4'd7, 4'd8: st_acc = {10'd0, Pr2};
+            default:    st_acc = {10'd0, Pr3};
+        endcase
+    end
+    wire [35:0] st_add = (m2_tag <= 4'd2) ? m2_e : m2_tag[0] ? {2'b00, m2_lo} : {2'b00, m2_hi};
+    wire [35:0] st_sum = st_acc + st_add;
 
     // ---------------------------------------------------------------- walk
     reg [11:0] x, y, r1;
@@ -117,11 +137,12 @@ module tsr_raster #(
     wire row_end = (x == xmax) || (!in_tri && seen_in);
     wire last_row = (y == r1);
     wire signed [35:0] Ern0 = Er0 + dEy0, Ern1 = Er1 + dEy1, Ern2 = Er2 + dEy2;
-    wire [33:0] Prn0 = Pr0 + gy0, Prn1 = Pr1 + gy1, Prn2 = Pr2 + gy2, Prn3 = Pr3 + gy3;
+    wire [33:0] Prn0 = Pr0 + gy0;
+    wire [25:0] Prn1 = Pr1 + gy1, Prn2 = Pr2 + gy2, Prn3 = Pr3 + gy3;
 
     // ---------------------------------------------------------------- shading pipeline
-    function [7:0] clamp8(input [33:0] p);
-        clamp8 = p[33] ? 8'd0 : (|p[32:24]) ? 8'd255 : p[23:16];
+    function [7:0] clamp8(input [25:0] p);  // 8.16 colour, mod 2^26
+        clamp8 = p[25] ? 8'd0 : p[24] ? 8'd255 : p[23:16];
     endfunction
     function [15:0] clamp16(input [33:0] p);
         clamp16 = p[33] ? 16'd0 : (|p[32:32]) ? 16'hFFFF : p[31:16];
@@ -204,7 +225,7 @@ module tsr_raster #(
             s0_dither <= flags[6];
             if (state != S_CLEAR) begin
                 col_we <= s0_v && z_pass;
-                col_waddr <= (bank ? BANK1 : {CAW{1'b0}}) + s0_addr;
+                col_waddr <= {bank, s0_addr};
                 col_wdata <= {r5, g6, b5};
                 z_we <= s0_v && z_pass && s0_zwrite;
                 z_waddr <= s0_addr;
@@ -221,23 +242,19 @@ module tsr_raster #(
             m2_p <= m1_a * m1_b;
             if (m2_v) begin
                 case (m2_tag)
-                    4'd0: Er0 <= Er0 + m2_e;
-                    4'd1: Er1 <= Er1 + m2_e;
-                    4'd2: Er2 <= Er2 + m2_e;
-                    4'd3: Pr0 <= Pr0 + m2_lo;
-                    4'd4: Pr0 <= Pr0 + m2_hi;
-                    4'd5: Pr1 <= Pr1 + m2_lo;
-                    4'd6: Pr1 <= Pr1 + m2_hi;
-                    4'd7: Pr2 <= Pr2 + m2_lo;
-                    4'd8: Pr2 <= Pr2 + m2_hi;
-                    4'd9: Pr3 <= Pr3 + m2_lo;
-                    default: Pr3 <= Pr3 + m2_hi;
+                    4'd0: Er0 <= st_sum;
+                    4'd1: Er1 <= st_sum;
+                    4'd2: Er2 <= st_sum;
+                    4'd3, 4'd4: Pr0 <= st_sum[33:0];
+                    4'd5, 4'd6: Pr1 <= st_sum[25:0];
+                    4'd7, 4'd8: Pr2 <= st_sum[25:0];
+                    default:    Pr3 <= st_sum[25:0];
                 endcase
             end
 
             // ---- record fetch receive side
             recv_v <= (state == S_FETCH);
-            recv_i <= fetch_i;
+            recv_j <= fetch_j;
 
             case (state)
                 S_IDLE: begin
@@ -259,14 +276,14 @@ module tsr_raster #(
                 S_FLATCH: begin
                     count <= front_count;
                     clear_col <= front_clear;
-                    tri_base <= front_sel ? FRONT1 : {RAW{1'b0}};
+                    tri_base <= front_sel ? FRONT1 : {SW{1'b0}};
                     frame_valid <= 1'b1;
                     n <= 6'd0;
                     state <= S_IDLE;
                 end
                 S_CLEAR: begin
                     col_we <= 1'b1;
-                    col_waddr <= (bank ? BANK1 : {CAW{1'b0}}) + clr_i;
+                    col_waddr <= {bank, clr_i};
                     col_wdata <= clear_col;
                     z_we <= 1'b1;
                     z_waddr <= clr_i;
@@ -274,7 +291,7 @@ module tsr_raster #(
                     clr_i <= clr_i + 1'b1;
                     if (clr_i == STRIP_PIX - 1) begin
                         t <= {TW{1'b0}};
-                        tri_addr <= tri_base;
+                        tri_slot <= tri_base;
                         state <= S_TRI;
                     end
                 end
@@ -283,41 +300,46 @@ module tsr_raster #(
                         clr_i <= {ZAW{1'b0}};
                         state <= S_DRAIN;
                     end else begin
-                        fetch_i <= 5'd0;
+                        fetch_j <= 2'd0;
                         state <= S_FETCH;
                     end
                 end
-                S_FETCH: begin
-                    if (fetch_i != 5'd19) fetch_i <= fetch_i + 5'd1;
+                S_FETCH: begin  // record = 4 rows of 5 words, read in parallel
+                    if (fetch_j != 2'd3) fetch_j <= fetch_j + 2'd1;
                     if (recv_v) begin
-                        case (recv_i)
-                            5'd0: begin
+                        case (recv_j)
+                            2'd0: begin  // words 0-4: bbox, flags, E00
                                 ymin <= w_ymin;
                                 ymax <= w_ymax;
-                                flags <= rec_rdata[35:28];
+                                flags <= rec_q0[35:28];
+                                xmin <= rec_q1[11:0];
+                                xmax <= rec_q1[23:12];
+                                Er0 <= rec_q2;
+                                Er1 <= rec_q3;
+                                Er2 <= rec_q4;
                                 if (w_ymax < y0 || w_ymin > y1) state <= S_NEXT;  // misses strip
                             end
-                            5'd1: begin xmin <= rec_rdata[11:0]; xmax <= rec_rdata[23:12]; end
-                            5'd2: Er0 <= rec_rdata;
-                            5'd3: Er1 <= rec_rdata;
-                            5'd4: Er2 <= rec_rdata;
-                            5'd5: begin Bx0 <= rec_rdata[16:0]; By0 <= rec_rdata[33:17]; end
-                            5'd6: begin Bx1 <= rec_rdata[16:0]; By1 <= rec_rdata[33:17]; end
-                            5'd7: begin Bx2 <= rec_rdata[16:0]; By2 <= rec_rdata[33:17]; end
-                            5'd8:  Pr0 <= rec_rdata[33:0];
-                            5'd9:  gx0 <= rec_rdata[33:0];
-                            5'd10: gy0 <= rec_rdata[33:0];
-                            5'd11: Pr1 <= rec_rdata[33:0];
-                            5'd12: gx1 <= rec_rdata[33:0];
-                            5'd13: gy1 <= rec_rdata[33:0];
-                            5'd14: Pr2 <= rec_rdata[33:0];
-                            5'd15: gx2 <= rec_rdata[33:0];
-                            5'd16: gy2 <= rec_rdata[33:0];
-                            5'd17: Pr3 <= rec_rdata[33:0];
-                            5'd18: gx3 <= rec_rdata[33:0];
-                            default: begin
-                                gy3 <= rec_rdata[33:0];
-                                // first row of this triangle in_tri the strip
+                            2'd1: begin  // words 5-9: edge vectors, z plane
+                                Bx0 <= rec_q0[16:0]; By0 <= rec_q0[33:17];
+                                Bx1 <= rec_q1[16:0]; By1 <= rec_q1[33:17];
+                                Bx2 <= rec_q2[16:0]; By2 <= rec_q2[33:17];
+                                Pr0 <= rec_q3[33:0];
+                                gx0 <= rec_q4[33:0];  // z plane keeps 34 bits
+                            end
+                            2'd2: begin  // words 10-14
+                                gy0 <= rec_q0[33:0];
+                                Pr1 <= rec_q1[25:0];
+                                gx1 <= rec_q2[25:0];
+                                gy1 <= rec_q3[25:0];
+                                Pr2 <= rec_q4[25:0];
+                            end
+                            default: begin  // words 15-19
+                                gx2 <= rec_q0[25:0];
+                                gy2 <= rec_q1[25:0];
+                                Pr3 <= rec_q2[25:0];
+                                gx3 <= rec_q3[25:0];
+                                gy3 <= rec_q4[25:0];
+                                // first row of this triangle within the strip
                                 dy <= (ymin < y0) ? (y0 - ymin) : 12'd0;
                                 y  <= (ymin < y0) ? y0 : ymin;
                                 r1 <= (ymax > y1) ? y1 : ymax;
@@ -358,13 +380,13 @@ module tsr_raster #(
                     end else begin
                         x <= x + 12'd1;
                         pix_addr <= pix_addr + 1'b1;
-                        E0 <= E0 + dEx0; E1 <= E1 + dEx1; E2 <= E2 + dEx2;
+                        E0 <= E0 - sBy0; E1 <= E1 - sBy1; E2 <= E2 - sBy2;
                         P0 <= P0 + gx0;  P1 <= P1 + gx1;  P2 <= P2 + gx2;  P3 <= P3 + gx3;
                     end
                 end
                 S_NEXT: begin
                     t <= t + 1'b1;
-                    tri_addr <= tri_addr + 5'd20;
+                    tri_slot <= tri_slot + 1'b1;
                     state <= S_TRI;
                 end
                 S_DRAIN: begin  // let the last pixels retire
