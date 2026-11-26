@@ -29,6 +29,7 @@ GOWIN_PACK = oss("gowin_pack")
 OPENFPGALOADER = oss("openFPGALoader")
 
 CXX = os.environ.get("TSR_CXX") or shutil.which("g++") or r"C:\msys64\mingw64\bin\g++.exe"
+CC = os.environ.get("TSR_CC") or shutil.which("gcc") or os.path.join(os.path.dirname(CXX), "gcc" + EXE)
 RV_PREFIX = os.environ.get(
     "TSR_RV_PREFIX", r"C:\AMDDesignTools\2026.1\gnu\riscv\nt\bin\riscv64-unknown-elf-")
 RV_ARCH = ["-march=rv32im", "-mabi=ilp32"]
@@ -45,7 +46,8 @@ def env():
 def run(cmd, cwd=None, check=True, quiet=False, timeout=None):
     """Run a command (list), return CompletedProcess with text output."""
     if not quiet:
-        print("  $ " + " ".join(os.path.basename(c) if i == 0 else c for i, c in enumerate(cmd)))
+        shown = " ".join(os.path.basename(c) if i == 0 else c for i, c in enumerate(cmd))
+        print("  $ " + shown.replace(ROOT + os.sep, "").replace(ROOT, "."))
     p = subprocess.run(cmd, cwd=cwd, env=env(), capture_output=True, text=True,
                        timeout=timeout)
     if check and p.returncode != 0:
