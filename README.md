@@ -24,8 +24,27 @@ strip ahead of the beam ("beam racing").
 * Rasterizer: 14 frames (fill-rule meshes, random 64-triangle scenes, Z modes,
   scissor, dither) pixel-exact; CDC with unrelated core/pixel clocks.
 * CPU: RV32I and RV32IM builds checked against the same C program on the host.
-* Tang Nano 9K bitstream: 77 % of LUTs, 55 MHz Fmax at a 25.2 MHz clock
+* Hardware vertex transform (v2): `DRAW` transforms up to 64 vertices
+  (3×3 matrix + translation, perspective divide, near-plane and guard-band
+  culling) and assembles indexed triangles in SPU microcode; a 40-vertex /
+  80-triangle torus scene renders pixel-exact.
+* Tang Nano 9K bitstream: 76 % of LUTs, 45 MHz Fmax at a 25.2 MHz clock
   (not yet run on a board).
+
+## v2 against v1 (measured)
+
+| | v1 (`main`) | v2 |
+|---|---|---|
+| CPU clocks to build one cube frame | ~54,500 | **2,987** (18× less) |
+| Where vertices are transformed | CPU, software multiply | GPU microcode, 228 clocks / vertex |
+| 9K LUT4 (build report) | 6,676 (77 %) | 6,551 (76 %) |
+| Post-route Fmax (needs 25.2 MHz) | 55.5 MHz | 45.3 MHz |
+
+v2 does the vertex work in hardware in no more logic than v1. A bit-serial
+RV32I core (`rtl/cpu/tsr_rv32s.v`, `build.py --cpu serial`) is also included:
+about 2.5× smaller than the RV32I multi-cycle core on its own (524 against 1,322
+LUT+ALU), but in the full 9K
+design it saves only ~120 LUTs while running 8× slower, so it is not the default.
 
 ## Layout
 
@@ -34,7 +53,7 @@ rtl/common    shared RTL: RAMs, CDC synchronisers
 rtl/video     video timing, strip scanout, TMDS encoder
 rtl/gpu       command processor, SPU (microcoded setup) + microcode, divider, triangle store,
               rasterizer, GPU top
-rtl/cpu       tsr_rv32 (RV32I / RV32IM multi-cycle core) and its mul/div unit
+rtl/cpu       tsr_rv32 (RV32I / RV32IM multi-cycle core), its mul/div unit, tsr_rv32s (bit-serial RV32I)
 rtl/soc       9K SoC: CPU + RAM + GPU + UART/LEDs
 rtl/platform  board tops and constraints (tangnano9k)
 model         C++ golden model and vector generators
@@ -49,7 +68,8 @@ scripts       tool paths, firmware builder, SPU assembler, image helpers
 ```sh
 python sim/run.py                    # model + all testbenches (the gpu test takes ~15 min)
 python sim/run.py model setup raster # a quick subset
-python syn/tangnano9k/build.py       # firmware -> Yosys -> nextpnr-himbaechel -> gowin_pack
+python syn/tangnano9k/build.py       # firmware -> Yosys -> nextpnr-himbaechel -> gowin_pack (--cpu serial|mc)
+python scripts/area.py tsr_spu rtl/common/tsr_ram_sdp.v rtl/gpu/tsr_divider.v rtl/gpu/tsr_spu.v  # one module's LUTs
 python syn/tangnano9k/breakdown.py   # per-module LUT/ALU/DFF usage on the 9K
 python syn/xilinx7/run.py            # Vivado OOC synthesis of the scaled-up core (VC709 part)
 ```

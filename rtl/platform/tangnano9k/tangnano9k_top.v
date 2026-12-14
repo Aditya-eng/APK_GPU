@@ -68,10 +68,10 @@ module tangnano9k_top (
     wire [31:0] sim_code;
     wire [7:0] uart_char;
 `ifndef TSR_CPU_SERIAL
-`define TSR_CPU_SERIAL 1
+`define TSR_CPU_SERIAL 0
 `endif
     tsr_soc #(
-        // RV32I (libgcc mul/div); v2 default: the bit-serial core (build.py --cpu mc: multi-cycle)
+        // RV32I (libgcc mul/div); multi-cycle core by default (build.py --cpu serial: bit-serial)
         .CLK_HZ(25_200_000), .BAUD(115_200), .HAS_M(0), .CPU_SERIAL(`TSR_CPU_SERIAL),
         .FW_B0("fw_b0.hex"), .FW_B1("fw_b1.hex"), .FW_B2("fw_b2.hex"), .FW_B3("fw_b3.hex")
     ) u_soc (

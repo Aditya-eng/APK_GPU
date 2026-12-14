@@ -3,8 +3,9 @@ firmware (RV32IM GCC) -> Yosys synth_gowin -> nextpnr-himbaechel -> gowin_pack.
 
     python syn/tangnano9k/build.py [--seed N] [--cpu serial|mc] [--out NAME] [--synth-only]
 
---cpu mc builds the multi-cycle tsr_rv32 host CPU instead of the bit-serial
-tsr_rv32s (the v2 default). Output: build/<NAME, default tangnano9k>/tessera.fs plus yosys.log / nextpnr.log / report.json.
+--cpu selects the host CPU: mc = multi-cycle tsr_rv32 (default; 18x less CPU
+time per cube frame than v1), serial = bit-serial tsr_rv32s (about the same
+placed area on the 9K, 8x slower). Output: build/<NAME, default tangnano9k>/tessera.fs plus yosys.log / nextpnr.log / report.json.
 Program the board (SRAM, lost at power-off):
     openFPGALoader -b tangnano9k build/tangnano9k/tessera.fs
 Program the on-board flash (persistent):
@@ -69,7 +70,7 @@ def pack(d):
 
 def main(argv):
     seed = argv[argv.index("--seed") + 1] if "--seed" in argv else "1"
-    cpu = argv[argv.index("--cpu") + 1] if "--cpu" in argv else "serial"
+    cpu = argv[argv.index("--cpu") + 1] if "--cpu" in argv else "mc"
     out = argv[argv.index("--out") + 1] if "--out" in argv else "tangnano9k"
     d = tools.mkdir(out)
     root = tools.ROOT
