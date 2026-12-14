@@ -56,5 +56,15 @@ Finding: in the full flattened design the serial core saves only ~120 LUT4
 against the multi-cycle core (standalone the gap looked like ~800), while it is
 8x slower. The multi-cycle build is the better default; serial stays an option.
 
-In flight at last checkpoint: place-and-route `build.py --out tn9k_v2`;
-`gpu_sameclk` (checks the CP change end to end, prints SPU cost per job).
+Also verified: `gpu_sameclk` PASS (0 pixel / order errors, 0 underruns).
+SPU cost per job: vertex transform avg 228 / worst 258 clocks, indexed
+triangle avg 316 / worst 884, 2D TRI setup avg 615 / worst 844.
+The 9K build now defaults to the multi-cycle CPU (`--cpu serial` for the other).
+README and roadmap carry the v1-vs-v2 table.
+
+**Stopped here (2026-12-15, at the owner's request).** The full regression
+(`python sim/run.py`) was started after the last RTL change and stopped before
+any test finished, so resume with it. Since the last full run these passed
+individually: model, setup, raster, gpu_sameclk, soc (before the trims),
+soc_s, cpu_s. Not rerun after the trims: tmds, video, gpu, cpu, cpu_i, soc, soc_s.
+Then: commit, ask the owner before pushing `tessera-v2`.
