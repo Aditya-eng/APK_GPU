@@ -44,9 +44,17 @@ Yosys count is **LUT 5,151 / ALU 1,313** (v2 before: 5,481 / 1,347; v1 5,175 /
 3. Rerun the full regression (`python sim/run.py`, ~30 min; add `cpu_s soc_s`).
 4. Final v1-vs-v2 table in README / roadmap; commit; ask before pushing.
 
-**v2 + multi-cycle CPU bitstream builds** (`build/tn9k_v2mc/tessera.fs`):
-LUT4 6,551 / 8,640 (76 %), ALU 1,568, DFF 2,827, BSRAM 24/26, Fmax 45.3 MHz
-(v1: 77 %, 55 MHz; target 25.2 MHz).
+**Both v2 bitstreams place and route** (nextpnr report, same counting as v1):
+
+| Build | LUT4 | ALU | Fmax | CPU clocks / cube frame |
+|---|---|---|---|---|
+| v1 `main` (multi-cycle RV32I) | 6,855 (79 %) | 1,552 | 55.5 MHz | ~54,500 |
+| v2 + serial CPU (`build/tn9k_v2`) | 6,797 (78 %) | 1,518 | 58.4 MHz | ~25,200 |
+| v2 + multi-cycle CPU (`build/tn9k_v2mc`) | 6,915 (80 %) | 1,568 | 45.3 MHz | 2,987 |
+
+Finding: in the full flattened design the serial core saves only ~120 LUT4
+against the multi-cycle core (standalone the gap looked like ~800), while it is
+8x slower. The multi-cycle build is the better default; serial stays an option.
 
 In flight at last checkpoint: place-and-route `build.py --out tn9k_v2`;
 `gpu_sameclk` (checks the CP change end to end, prints SPU cost per job).
