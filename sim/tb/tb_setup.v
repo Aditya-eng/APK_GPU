@@ -9,7 +9,7 @@ module tb_setup;
     always #5 clk = ~clk;
     reg rst = 1, start = 0;
     reg        host_we = 0;
-    reg [4:0]  host_waddr = 0;
+    reg [5:0]  host_waddr = 0;
     reg [31:0] host_wdata = 0;
     wire busy, done, accepted, we;
     wire [6:0]  wslot;
@@ -17,7 +17,7 @@ module tb_setup;
     wire [35:0] wdata;
     tsr_spu #(.SW(7), .UCODE("spu_setup.hex")) dut (
         .clk(clk), .rst(rst), .host_we(host_we), .host_waddr(host_waddr), .host_wdata(host_wdata),
-        .start(start), .slot(7'd42), .busy(busy), .done(done), .accepted(accepted),
+        .start(start), .entry(2'd0), .slot(7'd42), .busy(busy), .done(done), .accepted(accepted),
         .we(we), .wslot(wslot), .widx(widx), .wdata(wdata));
 
     reg [35:0] got [0:19];
@@ -31,7 +31,7 @@ module tb_setup;
             end
         end
 
-    task host_write(input [4:0] a, input [31:0] d);
+    task host_write(input [5:0] a, input [31:0] d);
         begin
             @(posedge clk); #1;
             host_we = 1; host_waddr = a; host_wdata = d;

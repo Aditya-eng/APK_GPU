@@ -1,12 +1,17 @@
 // tsr_ref — Tessera golden-model command line tool.
 //
-//   tsr_ref scene <basic|random|grid|ties|cube|overflow> <frames> <out.hex>
+//   tsr_ref scene <basic|random|grid|ties|cube|cubeseq|mesh3d|overflow>[,name...] <frames> <out.hex>
+//                 (frames 0: each scene's default count; DRAW buffers go to "@c00" in out.hex)
 //   tsr_ref render <cmds.hex> <out_prefix>     -> <prefix>_<k>.ppm, <prefix>_<k>.rec.hex
 //   tsr_ref setupvec <seed> <count> <in.hex> <exp.hex>
 //   tsr_ref selftest
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <string>
+#ifndef M_PI
+#define M_PI 3.14159265358979323846
+#endif
 
 #include "../sw/common/tsr_cmd.h"
 #include "../sw/fw/demo/cube_scene.h"
@@ -16,6 +21,18 @@ using namespace tsr;
 
 static std::vector<uint32_t>* g_out = nullptr;
 extern "C" void tsr_emit(uint32_t w) { g_out->push_back(w); }
+
+// DRAW buffers: copied into the scene's data section (word address DATA_BASE),
+// identical buffers shared.
+static const uint32_t DATA_BASE = 0xC00;
+static std::vector<uint32_t> g_data;
+extern "C" uint32_t tsr_buf(const uint32_t* p, uint32_t n) {
+    for (size_t a = 0; a + n <= g_data.size(); a++)
+        if (std::equal(p, p + n, g_data.begin() + long(a))) return DATA_BASE + uint32_t(a);
+    const uint32_t a = DATA_BASE + uint32_t(g_data.size());
+    g_data.insert(g_data.end(), p, p + n);
+    return a;
+}
 
 struct Rng {
     uint32_t s;
@@ -158,6 +175,52 @@ static void scene_mesh(int frames, bool ties, uint32_t seed, int GX = 6, int GY 
     }
 }
 
+
+// Indexed 3D meshes through the GPU transform (DRAW): a torus (40 vertices,
+// 80 triangles) plus the cube with a second matrix in the same frame, moving
+// through the near plane and out of the guard band in later frames.
+static void set_geometry(double ax, double ay, int tx, int ty, int tz) {
+    const double sx = std::sin(ax), cx = std::cos(ax), sy = std::sin(ay), cy = std::cos(ay);
+    const double m[9] = {cy, sx * sy, cx * sy, 0, cx, -sx, -sy, sx * cy, cx * cy};
+    uint32_t g[16];
+    for (int k = 0; k < 9; k++) g[k] = uint32_t(int32_t(std::lround(m[k] * 16384.0)));
+    g[9] = uint32_t(tx); g[10] = uint32_t(ty); g[11] = uint32_t(tz);
+    g[12] = 170 * 16; g[13] = 65535u * 256u; g[14] = TSR_XY(160 * 16, 120 * 16); g[15] = 256;
+    tsr_set_regs(TSR_REG_M00, g, 16);
+}
+
+static void scene_mesh3d(int frames) {
+    const int NU = 8, NV = 5;
+    static uint32_t vb[2 * NU * NV], ib[2 * NU * NV];
+    for (int u = 0; u < NU; u++)
+        for (int v = 0; v < NV; v++) {
+            const double a = 2 * M_PI * u / NU, b = 2 * M_PI * v / NV, rr = 300 + 120 * std::cos(b);
+            const int i = u * NV + v;
+            vb[2 * i] = TSR_VXY(int(std::lround(rr * std::cos(a))), int(std::lround(120 * std::sin(b))));
+            vb[2 * i + 1] = TSR_VZC(int(std::lround(rr * std::sin(a))),
+                                    TSR_RGB565(80 + 175 * u / NU, 255 - 200 * v / NV, 60 + 40 * v));
+            const int u1 = (u + 1) % NU, v1 = (v + 1) % NV;
+            const int a0 = u * NV + v, a1 = u1 * NV + v, a2 = u1 * NV + v1, a3 = u * NV + v1;
+            ib[2 * i] = TSR_IDX(a0, a1, a2);
+            ib[2 * i + 1] = TSR_IDX(a0, a2, a3);
+        }
+    static const int pose[4][5] = {  // tx ty tz (torus), cube tx tz
+        {0, 0, 1400, -700, 1800}, {150, -60, 900, 500, 1200}, {0, 0, 330, 0, 2400}, {2600, 0, 420, 300, 900}};
+    for (int f = 0; f < frames; f++) {
+        const int* P = pose[f & 3];
+        tsr_set_reg(TSR_REG_CLEAR, TSR_RGB565(10, 10, 30));
+        tsr_set_reg(TSR_REG_FLAGS, TSR_F_CULL_POS | TSR_ZFUNC(TSR_Z_LESS) | TSR_F_ZWRITE | TSR_F_GOURAUD |
+                                       (f & 1 ? TSR_F_DITHER : 0));
+        set_geometry(0.7 + 0.31 * f, 0.4 + 0.53 * f, P[0], P[1], P[2]);
+        tsr_draw(vb, NU * NV, ib, 2 * NU * NV);
+        tsr_set_reg(TSR_REG_FLAGS, TSR_F_CULL_NEG | TSR_ZFUNC(TSR_Z_LESS) | TSR_F_ZWRITE | TSR_F_GOURAUD);
+        set_geometry(0.2 * f, -0.45 * f, P[3], -100, P[4]);
+        cube_scene_draw();
+        tri_px(4, 4, 60, 8, 10, 40, 0, 0, 0, WHT, RED, BLU);  // a 2D triangle in the same frame
+        tsr_end_frame();
+    }
+}
+
 static void scene_cube(int frames) {
     for (int f = 0; f < frames; f++) cube_scene_frame(uint32_t(f * 8));
 }
@@ -170,9 +233,8 @@ static bool write_hex32(const char* path, const std::vector<uint32_t>& w) {
     return true;
 }
 
-static int cmd_scene(const char* name, int frames, const char* out) {
-    std::vector<uint32_t> w;
-    g_out = &w;
+static int scene_one(const char* name, int frames) {
+    if (frames <= 0) frames = !std::strcmp(name, "cube") || !std::strcmp(name, "mesh3d") ? 4 : 2;
     if (!std::strcmp(name, "basic")) scene_basic(frames);
     else if (!std::strcmp(name, "random")) scene_random(frames, 60, 12345);
     else if (!std::strcmp(name, "overflow")) scene_random(frames, 110, 777);
@@ -181,14 +243,39 @@ static int cmd_scene(const char* name, int frames, const char* out) {
     else if (!std::strcmp(name, "cube")) scene_cube(frames);
     else if (!std::strcmp(name, "cubeseq"))  // exactly what the demo firmware emits
         for (int f = 0; f < frames; f++) cube_scene_frame(uint32_t(f));
+    else if (!std::strcmp(name, "mesh3d")) scene_mesh3d(frames);
     else { std::fprintf(stderr, "unknown scene %s\n", name); return 2; }
-    return write_hex32(out, w) ? 0 : 1;
+    return 0;
+}
+
+static int cmd_scene(const char* names, int frames, const char* out) {
+    std::vector<uint32_t> w;
+    g_out = &w;
+    g_data.clear();
+    std::string list(names);
+    for (size_t p = 0; p <= list.size();) {
+        const size_t q = std::min(list.find(',', p), list.size());
+        if (int rc = scene_one(list.substr(p, q - p).c_str(), frames)) return rc;
+        p = q + 1;
+    }
+    if (w.size() > DATA_BASE) { std::fprintf(stderr, "command stream too long\n"); return 1; }
+    if (!write_hex32(out, w)) return 1;
+    if (!g_data.empty()) {
+        FILE* f = std::fopen(out, "a");
+        std::fprintf(f, "@%x\n", DATA_BASE);
+        for (uint32_t v : g_data) std::fprintf(f, "%08x\n", v);
+        std::fclose(f);
+    }
+    return 0;
 }
 
 static int cmd_render(const char* in, const char* prefix) {
     Config cfg;
     CommandProcessor cp(cfg);
-    cp.run(read_hex_words(in));
+    std::vector<uint32_t> image;
+    const std::vector<uint32_t> cmds = read_scene(in, &image);
+    cp.mem = &image;
+    cp.run(cmds);
     for (size_t k = 0; k < cp.frames.size(); k++) {
         const Frame& fr = cp.frames[k];
         char path[1024];

@@ -1,4 +1,4 @@
-// Tessera SoC for the Tang Nano 9K: tsr_rv32 host CPU, 8 KB RAM (4 byte lanes,
+// Tessera SoC for the Tang Nano 9K: tsr_rv32 (or bit-serial tsr_rv32s) host CPU, 8 KB RAM (4 byte lanes,
 // second port read by the GPU command processor), Tessera GPU, SYS block.
 // Memory map: docs/architecture.md section 8.
 `default_nettype none
@@ -6,6 +6,7 @@ module tsr_soc #(
     parameter CLK_HZ = 25_200_000,
     parameter BAUD   = 115_200,
     parameter HAS_M  = 1,
+    parameter CPU_SERIAL = 0,  // 1: bit-serial RV32I core (tsr_rv32s), HAS_M ignored
     parameter FW_B0  = "",
     parameter FW_B1  = "",
     parameter FW_B2  = "",
@@ -34,10 +35,19 @@ module tsr_soc #(
     wire [3:0]  mem_wstrb;
     reg         mem_ready;
     reg  [31:0] mem_rdata;
-    tsr_rv32 #(.HAS_M(HAS_M)) u_cpu (
-        .clk(clk_core), .rst(rst_core), .mem_valid(mem_valid), .mem_addr(mem_addr),
-        .mem_wdata(mem_wdata), .mem_wstrb(mem_wstrb), .mem_ready(mem_ready),
-        .mem_rdata(mem_rdata), .trap(cpu_trap));
+    generate
+        if (CPU_SERIAL) begin : g_cpu
+            tsr_rv32s u_cpu (
+                .clk(clk_core), .rst(rst_core), .mem_valid(mem_valid), .mem_addr(mem_addr),
+                .mem_wdata(mem_wdata), .mem_wstrb(mem_wstrb), .mem_ready(mem_ready),
+                .mem_rdata(mem_rdata), .trap(cpu_trap));
+        end else begin : g_cpu
+            tsr_rv32 #(.HAS_M(HAS_M)) u_cpu (
+                .clk(clk_core), .rst(rst_core), .mem_valid(mem_valid), .mem_addr(mem_addr),
+                .mem_wdata(mem_wdata), .mem_wstrb(mem_wstrb), .mem_ready(mem_ready),
+                .mem_rdata(mem_rdata), .trap(cpu_trap));
+        end
+    endgenerate
 
     wire access  = mem_valid && !mem_ready;
     wire sel_ram = (mem_addr[31:28] == 4'h0);

@@ -1,4 +1,4 @@
-# Tessera GPU — Architecture Specification (v0.1)
+# Tessera GPU — Architecture Specification (v2)
 
 Tessera is a fixed-function, tile/strip-based 3D rasterizer designed to scale
 from a micro FPGA (Sipeed Tang Nano 9K, Gowin GW1NR-9) up to mid-range parts
@@ -154,30 +154,58 @@ for each attribute p in (z, r8, g8, b8):
 
 `v0` is never swapped, so it is the provoking vertex for flat shading.
 
-### Setup Processing Unit (SPU)
+### Setup / Geometry Processing Unit (SPU v2)
 
-Setup runs as microcode (`rtl/gpu/spu_setup.spu`, 212 instructions) on a small
-programmable engine, `rtl/gpu/tsr_spu.v`, assembled by `scripts/spuasm.py`:
+Setup, the vertex transform and indexed primitive assembly run as microcode
+(`rtl/gpu/spu_setup.spu`, 276 instructions) on a small programmable engine,
+`rtl/gpu/tsr_spu.v`, assembled by `scripts/spuasm.py`:
 
-* 32 registers of 36 bits and the microcode share two 512×36 block RAMs (both
-  written together; port A also fetches microcode), so operand selection needs
-  no multiplexers. `r31` reads as zero.
+* 64 registers of 36 bits, the microcode and a 64-vertex **post-transform
+  vertex cache** share two 512×36 block RAMs (both written together; port A
+  also fetches microcode), so operand selection needs no multiplexers. Map:
+  `r0..r63` (`r63` reads as zero), microcode from 64 (a jump table at 64..66
+  selects the entry), vertex cache at 384..511 (two words per vertex).
 * One 36-bit ALU, one signed 18×18 multiply-accumulator into a 40-bit
   accumulator (shift 0 / 17 / 34 for the chunked `gx·(cx−x0)` mod 2^38), and the
-  54-iteration divider. Two clocks per instruction plus divider stalls: at most
-  844 clocks per Gouraud triangle.
-* The command processor writes the TRI vertex words into `r0..r5` and the render
-  state into `r6` (flags), `r7`, `r8` (scissor, high bounds clamped to the render
-  target as they are stored — the same result as clamping in setup).
-* Instruction word `[35:31] op [30:26] d [25:21] a [20:16] b [15:0] imm`; ops:
-  `add sub addi min max sra4 sll4 unpk tlb mova` (ALU), `mset madd msub` (MAC),
-  `out` (write a record word in one of seven formats), `div`, `brz brneg brpos
-  brbc jmp`, `accept`, `reject`.
+  54-iteration divider (with an overflow flag: quotient ≥ 2^34). Two clocks per
+  instruction (three for `ldx`) plus divider stalls: at most 846 clocks per
+  Gouraud triangle.
+* Entry 0 (`TRI`): the command processor writes the vertex words into `r0..r5`.
+  Entry 1 (DRAW vertex): `r0`, `r1` = model-space vertex, `r2` = 2·index.
+  Entry 2 (DRAW triangle): `r0` = `{i2, i1, i0}`. Render state lives in `r6`
+  (flags), `r7`, `r8` (scissor, high bounds clamped to the render target as they
+  are stored — the same result as clamping in setup); the geometry registers
+  `G0..G15` (`SET_REG` 16..31) in `r32..r47`. Host writes are sign-extended
+  from 32 to 36 bits.
+* Instruction word `[35:31] op [30:25] d [24:19] a [18:13] b [12:0] imm`; ops:
+  `add sub addi min max sra4 sll4 unpk tlb pack` (ALU), `mova`/`movq` (move the
+  accumulator / quotient, arithmetic shift 0, 14 or 20), `mset madd msub` (MAC),
+  `ldx stx` (register-file indexed load / store, for the vertex cache), `out`
+  (write a record word in one of seven formats), `div`, `brz brneg brpos brbc
+  brov jmp`, `accept`, `reject`.
 
-Because setup is a program, the same engine can later run other per-triangle or
-per-vertex work (e.g. a fixed-point vertex transform) without new hardware.
+### Vertex transform (DRAW, exact integer algorithm)
 
----
+For each vertex `(x, y, z)` (signed 16-bit model units) of a DRAW, with the
+geometry registers `M` (3×3, Q14, used as 18-bit signed), `T`, `FOCAL` (1/16
+pixel), `ZK`, `VPC = {cy, cx}` (1/16 pixel) and `NEAR`:
+
+1. `E_r = ((M_r0·x + M_r1·y + M_r2·z) >>> 14) + T_r` (40-bit accumulator,
+   36-bit registers; `E.x`, `E.y` must fit 18 bits signed to be meaningful).
+2. If `E.z < NEAR` the vertex is **culled**.
+3. `q = trunc((E.x·FOCAL) · 2^20 / E.z)` (sign-magnitude divide); if
+   `|q| ≥ 2^34` (more than 1024 pixels off centre) the vertex is culled;
+   `sx = cx + (q >>> 20)`; likewise `sy = cy − ((E.y·FOCAL·2^20 / E.z) >>> 20)`.
+4. `depth = max(0, 65535 − (trunc(ZK·2^20 / E.z) >>> 20))`.
+5. The cache gets `xy = {sy[15:0], sx[15:0]}`, `zc = {depth[15:0], rgb565}`;
+   a culled vertex gets `xy = 0x8000_8000` (unreachable for a live vertex).
+
+A DRAW triangle that uses a culled vertex is rejected (guard band instead of
+clipping: triangles crossing the near plane, or with a vertex more than 1024
+pixels from the centre, disappear rather than being clipped). Otherwise its
+three cached vertices go through triangle setup exactly as a `TRI` packet. The
+cache keeps its contents between DRAWs, so later DRAWs may reuse vertices.
+`model/tsr_model.h` (`transform`, `assemble`) is the executable form.
 
 ## 5. Strip rasterization (exact)
 
@@ -231,6 +259,7 @@ Header: `[31:24]` opcode, `[23:0]` arguments.
 | 0x02 | `TRI` | 6 words: `v0.xy v0.zc v1.xy v1.zc v2.xy v2.zc` | set up one triangle into the back frame |
 | 0x03 | `END_FRAME` | — | back frame complete; CP stalls until it is swapped to front at vblank |
 | 0x04 | `FENCE` | hdr `[23:0]` value | `FENCE = value` once all earlier work has been consumed |
+| 0x05 | `DRAW` | 2 words: `{nverts[31:16], vb[15:0]}`, `{ntris[31:16], ib[15:0]}` | transform `min(nverts, 64)` vertices from word address `vb` (2 words each: `{y, x}`, `{z, rgb565}`), then set up `ntris` indexed triangles from `ib` (one word each: `{i2[23:16], i1[15:8], i0[7:0]}`, 6 bits used) |
 
 Vertex words: `xy = {y[15:0], x[15:0]}`, `zc = {z[15:0], rgb565[15:0]}`.
 More than `MAX_TRIS` accepted triangles in one frame are dropped and set the
@@ -244,6 +273,12 @@ sticky `TRI_OVERFLOW` status bit.
 | 1 | `CLEAR_COLOR` | 0 | `[15:0]` RGB565, latched into the frame at `END_FRAME` |
 | 2 | `SCISSOR_X` | `{RT_W-1, 0}` | `[11:0]` xmin, `[27:16]` xmax |
 | 3 | `SCISSOR_Y` | `{RT_H-1, 0}` | `[11:0]` ymin, `[27:16]` ymax |
+| 16..24 | `M00..M22` | 0 | 3×3 matrix, row major, Q14 (18-bit signed range) |
+| 25..27 | `TX, TY, TZ` | 0 | translation, model units |
+| 28 | `FOCAL` | 0 | focal length, 1/16 pixel |
+| 29 | `ZK` | 0 | depth numerator (`depth = 65535 − ZK / z`) |
+| 30 | `VPC` | 0 | viewport centre `{cy, cx}`, 1/16 pixel each |
+| 31 | `NEAR` | 0 | near plane, model units |
 
 `RENDER_FLAGS` and scissor are captured **per triangle** at setup time.
 
@@ -261,7 +296,7 @@ the two frame buffers.
 
 | Offset | Name | Access | Description |
 |---|---|---|---|
-| 0x00 | `ID` | R | `0x54535231` ("TSR1") |
+| 0x00 | `ID` | R | `0x54535232` ("TSR2") |
 | 0x04 | `STATUS` | R | `[0]` CP busy, `[1]` back frame queued (waiting for swap), `[2]` raster busy, `[3]` TRI_OVERFLOW (sticky) |
 | 0x08 | `RING_BASE` | W | ring start, word address in shared RAM |
 | 0x0C | `RING_MASK` | W | ring size in words − 1 (power of two) |
@@ -288,7 +323,14 @@ the two frame buffers.
 | `0x2000_000C` | `CYCLES` (R, free-running core-clock counter) |
 | `0x2000_0010` | `SIM_EXIT` (W, ends simulation; ignored in hardware) |
 
-The CPU is Tessera's own RISC-V core (`rtl/cpu/tsr_rv32.v`): multi-cycle,
+The v2 9K build uses `rtl/cpu/tsr_rv32s.v`, a **bit-serial RV32I** core: two
+32-bit shift registers and a 1-bit ALU, immediates picked bit by bit out of the
+instruction register, the PC with its own +4 incrementer and everything else
+(targets, addresses, link values) through the serial ALU. CPI 37 on the
+differential test. With the GPU transforming vertices, the host only writes
+about 25 command words per cube frame, so the slow core costs nothing visible.
+
+The multi-cycle core (`rtl/cpu/tsr_rv32.v`, `build.py --cpu mc`) is also kept: multi-cycle,
 serial shifter, synchronous-read register file, no CSRs or interrupts.
 `HAS_M = 1` adds the iterative RV32M unit (36 clocks per mul/div). The 9K build
 uses `HAS_M = 0` (RV32I) to fit the LUT budget; its firmware is compiled with

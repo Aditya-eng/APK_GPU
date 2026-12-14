@@ -36,7 +36,7 @@ def build_model():
                "-o", REF, rel("model", "tsr_ref.cpp"), obj])
 
 
-SCENE_FRAMES = {"basic": 2, "random": 2, "grid": 2, "ties": 2, "cube": 4, "overflow": 2}
+SCENE_FRAMES = {"basic": 2, "random": 2, "grid": 2, "ties": 2, "cube": 4, "mesh3d": 4, "overflow": 2}
 
 
 def make_scene(name):
@@ -88,6 +88,8 @@ def iverilog(name, top, sources, defines=None, plusargs=None, timeout=3600):
     r = tools.run([tools.VVP, "-n", vvp] + [f"+{p}" for p in (plusargs or [])], cwd=d,
                   check=False, timeout=timeout)
     out = r.stdout.strip()
+    with open(os.path.join(d, "sim.log"), "w") as f:  # full transcript
+        f.write(out + "\n")
     global LAST_OUT
     LAST_OUT = out
     lines = out.splitlines()
@@ -168,14 +170,12 @@ def t_setup():
 
 # ----------------------------------------------------------------------------- phase 3a
 def gpu_stream(d, scenes):
-    """Concatenate scene command streams, render them with the model, stage files in d."""
-    words = []
-    for name in scenes:
-        hexf, _ = make_scene(name)
-        words += [ln.strip() for ln in open(hexf) if ln.strip()]
-    with open(os.path.join(d, "cmds.hex"), "w") as f:
-        f.write("\n".join(words) + "\n")
-    out = tools.run([REF, "render", os.path.join(d, "cmds.hex"), os.path.join(d, "exp")], quiet=True).stdout
+    """One command stream (plus DRAW data section) for the scenes, rendered by the model."""
+    cmds = os.path.join(d, "cmds.hex")
+    tools.run([REF, "scene", ",".join(scenes), "0", cmds], quiet=True)
+    lines = [ln.strip() for ln in open(cmds) if ln.strip()]
+    words = lines[:next((i for i, ln in enumerate(lines) if ln.startswith("@")), len(lines))]
+    out = tools.run([REF, "render", cmds, os.path.join(d, "exp")], quiet=True).stdout
     nexp = int(out.split("frames=")[1].split()[0])
     fence = int(out.split("fence=")[1].split()[0], 16)
     return len(words), nexp, fence
@@ -183,7 +183,7 @@ def gpu_stream(d, scenes):
 
 def run_gpu(name, same_clk):
     d = tools.mkdir(name)
-    nwords, nexp, fence = gpu_stream(d, ["basic", "cube"])
+    nwords, nexp, fence = gpu_stream(d, ["basic", "cube", "mesh3d"])
     spu_image(d)
     defines = {"NWORDS": str(nwords), "NEXP": str(nexp), "EXP_FENCE": str(fence)}
     if same_clk:
@@ -206,10 +206,11 @@ def t_gpu_sameclk():
 # ----------------------------------------------------------------------------- phase 3b
 import mkfw  # noqa: E402
 
-RTL_CPU = [rel("rtl", "cpu", "tsr_rv32_muldiv.v"), rel("rtl", "cpu", "tsr_rv32.v")]
+RTL_CPU = [rel("rtl", "cpu", "tsr_rv32_muldiv.v"), rel("rtl", "cpu", "tsr_rv32.v"),
+           rel("rtl", "cpu", "tsr_rv32s.v")]
 
 
-def run_cpu(name, has_m):
+def run_cpu(name, has_m, serial=False):
     d = tools.mkdir(name)
     mkfw.build(d, "fw", [rel("sw", "tests", "cputest.c")], arch="rv32im" if has_m else "rv32i")
     host = os.path.join(d, "cputest_host" + tools.EXE)
@@ -222,7 +223,10 @@ def run_cpu(name, has_m):
         return [ln for ln in lines if ln.startswith("alu=") or ln.startswith("CHK")]
 
     expect = results(host_out)
-    ok, d = iverilog(name, "tb_cpu", RTL_CPU + tb("tb_cpu.v"), defines={"HAS_M": "1" if has_m else "0"})
+    defines = {"HAS_M": "1" if has_m else "0"}
+    if serial:
+        defines["SERIAL"] = "1"
+    ok, d = iverilog(name, "tb_cpu", RTL_CPU + tb("tb_cpu.v"), defines=defines)
     got = results(LAST_OUT)
     print(f"    host: {' | '.join(expect)}")
     print(f"    rtl:  {' | '.join(got)}")
@@ -237,27 +241,44 @@ def t_cpu_i():
     return run_cpu("cpu_i", False)
 
 
+def t_cpu_s():  # bit-serial RV32I core (tsr_rv32s)
+    return run_cpu("cpu_s", False, serial=True)
+
+
 RTL_SOC = [rel("rtl", "common", "tsr_ram_dp.v"), rel("rtl", "soc", "tsr_uart_tx.v"),
            rel("rtl", "soc", "tsr_soc.v")]
 DEMO_SOURCES = [rel("sw", "fw", "demo", "main.c"), rel("sw", "fw", "demo", "cube_scene.c"),
                 rel("sw", "common", "tsr_ring.c")]
 
 
-def t_soc():
-    d = tools.mkdir("soc")
+def run_soc(name, serial):
+    d = tools.mkdir(name)
     mkfw.build(d, "fw", DEMO_SOURCES, stack_top="0x1800", arch="rv32i")  # 9K config: HAS_M = 0
     spu_image(d)
     nexp = 4
     tools.run([REF, "scene", "cubeseq", str(nexp), os.path.join(d, "cmds.hex")], quiet=True)
     tools.run([REF, "render", os.path.join(d, "cmds.hex"), os.path.join(d, "exp")], quiet=True)
-    ok, d = iverilog("soc", "tb_soc", RTL_COMMON + RTL_VIDEO + RTL_GPU + RTL_CPU + RTL_SOC
-                     + tb("tb_dvi_capture.v", "tb_soc.v"), defines={"NEXP": str(nexp)})
+    ok, d = iverilog(name, "tb_soc", RTL_COMMON + RTL_VIDEO + RTL_GPU + RTL_CPU + RTL_SOC
+                     + tb("tb_dvi_capture.v", "tb_soc.v"),
+                     defines={"NEXP": str(nexp), "CPU_SERIAL": "1" if serial else "0"})
+    for ln in open(os.path.join(d, "sim.log")).read().splitlines():
+        if "cpu: frame" in ln and int(ln.split("frame")[1].split()[0]) <= 3:
+            print("    " + ln.strip())
     to_png(d, "soc_frame.txt", "soc_frame.png")
     return ok
 
 
+def t_soc():
+    return run_soc("soc", serial=False)
+
+
+def t_soc_s():  # 9K configuration: bit-serial host CPU
+    return run_soc("soc_s", serial=True)
+
+
 TESTS = {"model": t_model, "tmds": t_tmds, "video": t_video, "raster": t_raster, "setup": t_setup,
-         "gpu": t_gpu, "gpu_sameclk": t_gpu_sameclk, "cpu": t_cpu, "cpu_i": t_cpu_i, "soc": t_soc}
+         "gpu": t_gpu, "gpu_sameclk": t_gpu_sameclk, "cpu": t_cpu, "cpu_i": t_cpu_i, "cpu_s": t_cpu_s, "soc": t_soc,
+         "soc_s": t_soc_s}
 
 
 def main(argv):

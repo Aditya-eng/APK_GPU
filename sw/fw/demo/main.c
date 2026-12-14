@@ -1,4 +1,4 @@
-/* Tessera 9K demo firmware: spinning Gouraud cube, rendered by the GPU.
+/* Tessera 9K demo firmware (v2): spinning Gouraud cube, transformed and rendered by the GPU.
  * The CPU only transforms 8 vertices per frame and streams 12 triangles into
  * the command ring; the GPU paces it (END_FRAME blocks until the vblank swap). */
 #include "cube_scene.h"
@@ -8,7 +8,7 @@
 #define RING_WORDS 512u
 
 int main(void) {
-    uart_puts("Tessera GPU v0.1, id ");
+    uart_puts("Tessera GPU v2, id ");
     uart_puthex(GPU_ID);
     uart_puts("\r\n");
     tsr_ring_init((volatile uint32_t *)RING_ADDR, RING_WORDS);

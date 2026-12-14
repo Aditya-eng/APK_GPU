@@ -77,7 +77,7 @@ module tsr_gpu #(
                 endcase
             end
             case (mmio_addr)
-                6'h00: mmio_rdata <= 32'h54535231;  // "TSR1"
+                6'h00: mmio_rdata <= 32'h54535232;  // "TSR2"
                 6'h01: mmio_rdata <= {28'd0, overflow, raster_busy, back_ready, cp_busy};
                 // RING_BASE / RING_MASK / RING_WPTR / CTRL are write-only (reads return 0)
                 6'h05: mmio_rdata <= rptr;
@@ -135,7 +135,8 @@ module tsr_gpu #(
     // ------------------------------------------------------------------ CP + setup
     wire        su_start, su_done, su_accepted, su_busy, su_we;
     wire        rf_we;
-    wire [4:0]  rf_waddr;
+    wire [5:0]  rf_waddr;
+    wire [1:0]  su_entry;
     wire [31:0] rf_wdata;
     wire [SW-1:0] su_wslot;
     wire [4:0]  su_widx;
@@ -146,14 +147,14 @@ module tsr_gpu #(
         .ring_base(ring_base), .ring_mask(ring_mask), .wptr(wptr), .rptr(rptr),
         .mem_raddr(ring_raddr), .mem_re(ring_re), .mem_rdata(ring_rdata),
         .rf_we(rf_we), .rf_waddr(rf_waddr), .rf_wdata(rf_wdata),
-        .su_start(su_start), .su_done(su_done), .su_accepted(su_accepted), .tri_accepted(tri_accepted),
+        .su_start(su_start), .su_entry(su_entry), .su_done(su_done), .su_accepted(su_accepted), .tri_accepted(tri_accepted),
         .end_frame(end_frame), .clear_color(cp_clear), .back_ready(back_ready),
         .fence(fence), .busy(cp_busy));
 
     tsr_spu #(.SW(SW), .UCODE(UCODE)) u_spu (
         .clk(clk_core), .rst(rst_core),
         .host_we(rf_we), .host_waddr(rf_waddr), .host_wdata(rf_wdata),
-        .start(su_start), .slot(back_slot),
+        .start(su_start), .entry(su_entry), .slot(back_slot),
         .busy(su_busy), .done(su_done), .accepted(su_accepted),
         .we(su_we), .wslot(su_wslot), .widx(su_widx), .wdata(su_wdata));
 
