@@ -54,9 +54,9 @@ module tsr_cmdproc #(
                S_INIT = 4'd5, S_VA = 4'd6, S_VB = 4'd7, S_VC = 4'd8, S_VD = 4'd9, S_VW = 4'd10,
                S_TA = 4'd11, S_TB = 4'd12, S_TW = 4'd13;
     reg [3:0]  st;
-    reg [MAW-1:0] gaddr, ibase;  // DRAW buffer read address, index buffer base
+    reg [MAW-1:0] gaddr;  // DRAW buffer read address
     reg [6:0]  nverts, vidx;
-    reg [15:0] ntris;
+    reg [7:0]  ntris;
     reg [1:0]  init_i;
     reg [7:0]  op;
     reg [7:0]  reg_idx;
@@ -150,19 +150,16 @@ module tsr_cmdproc #(
                             reg_idx <= reg_idx + 8'd1;
                             st <= (remaining == 8'd1) ? S_IDLE : S_READ;
                         end else if (op == 8'h05) begin  // DRAW {nverts, vb}, {ntris, ib}
+                            // word 1 starts the vertex pass; word 2 is read only after it
                             if (remaining == 8'd2) begin
-                                nverts <= (mem_rdata[31:16] > 16'd64) ? 7'd64 : mem_rdata[22:16];
+                                nverts <= mem_rdata[22] ? 7'd64 : mem_rdata[22:16];
                                 gaddr <= mem_rdata[MAW-1:0];
                                 vidx <= 7'd0;
-                                st <= S_READ;
+                                st <= (mem_rdata[22:16] != 7'd0) ? S_VA : S_READ;
                             end else begin
-                                ntris <= mem_rdata[31:16];
-                                ibase <= mem_rdata[MAW-1:0];
-                                if (nverts != 7'd0) st <= S_VA;
-                                else begin
-                                    gaddr <= mem_rdata[MAW-1:0];
-                                    st <= (mem_rdata[31:16] != 16'd0) ? S_TA : S_IDLE;
-                                end
+                                ntris <= mem_rdata[23:16];
+                                gaddr <= mem_rdata[MAW-1:0];
+                                st <= (mem_rdata[23:16] != 8'd0) ? S_TA : S_IDLE;
                             end
                         end else begin  // TRI vertex words -> SPU r0..r5
                             rf_we <= 1'b1;
@@ -196,25 +193,19 @@ module tsr_cmdproc #(
                     vidx <= vidx + 7'd1;
                     st <= S_VW;
                 end
-                S_VW: if (su_done) begin
-                    if (vidx != nverts) st <= S_VA;
-                    else begin
-                        gaddr <= ibase;
-                        st <= (ntris != 16'd0) ? S_TA : S_IDLE;
-                    end
-                end
+                S_VW: if (su_done) st <= (vidx != nverts) ? S_VA : S_READ;  // then DRAW word 2
                 // ---- DRAW triangle pass: r0 = {i2, i1, i0}
                 S_TA: begin gaddr <= gaddr + 1'b1; st <= S_TB; end
                 S_TB: begin
                     rf_we <= 1'b1; rf_waddr <= 6'd0; rf_wdata <= mem_rdata;
                     su_start <= 1'b1;
                     su_entry <= 2'd2;
-                    ntris <= ntris - 16'd1;
+                    ntris <= ntris - 8'd1;
                     st <= S_TW;
                 end
                 S_TW: if (su_done) begin
                     tri_accepted <= su_accepted;
-                    st <= (ntris != 16'd0) ? S_TA : S_IDLE;
+                    st <= (ntris != 8'd0) ? S_TA : S_IDLE;
                 end
                 S_FRAME: begin
                     // end_frame was pulsed when entering; wait for the swap at vblank

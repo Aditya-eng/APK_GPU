@@ -43,7 +43,7 @@ module tsr_gpu #(
     reg           cp_enable;
     wire [MAW-1:0] rptr;
     wire [23:0]   fence;
-    reg  [31:0]   swap_count;
+    reg  [15:0]   swap_count;
     reg  [15:0]   vblank_count, underrun_count;
     reg           overflow;
 
@@ -101,7 +101,7 @@ module tsr_gpu #(
             back_ready <= 1'b0;
             back_slot <= HALF;  // back half = 1 while front_sel = 0
             vblank_count <= 16'd0;
-            swap_count <= 32'd0;
+            swap_count <= 16'd0;
             underrun_count <= 16'd0;
             overflow <= 1'b0;
         end else begin
@@ -126,7 +126,7 @@ module tsr_gpu #(
                     back_count <= {TW{1'b0}};
                     back_ready <= 1'b0;
                     back_slot <= front_sel ? HALF : {SW{1'b0}};  // the old front becomes back
-                    swap_count <= swap_count + 32'd1;
+                    swap_count <= swap_count + 16'd1;
                 end
             end
         end

@@ -18,7 +18,7 @@ Source syntax (one instruction per line, ';' comments):
     label:
     add d, a, b      sub d, a, b      addi d, a, imm   min d, a, b   max d, a, b
     sra4 d, a        sll4 d, a        unpk d, a, FIELD tlb d, bx, by
-    mova d [, >>14 | >>20]            movq d [, >>14 | >>20]   (accumulator / quotient)
+    mova d [, >>14]  movq d, >>20     (accumulator / quotient, arithmetic shift)
     pack d, a, b     d = {b[15:0], a[15:0]}
     ldx d, a, imm    d = RF[a + imm]  stx a, b, imm    RF[a + imm] = b
     mset|madd|msub A, B [, <<17 | <<34]   A: reg | q0 | q1 | q2   B: reg | #const (0..31)
@@ -35,7 +35,6 @@ OPS = {"nop": 0, "add": 1, "sub": 2, "addi": 3, "min": 4, "max": 5, "sra4": 6, "
        "pack": 21, "ldx": 22, "stx": 23, "brov": 24}
 FIELDS = {"xlo": 0, "yhi": 1, "zhi": 2, "r8": 3, "g8": 4, "b8": 5, "lo12": 6, "hi12": 7,
           "i0x2": 8, "i1x2": 9, "i2x2": 10}
-SHIFTS = {">>14": 1, ">>20": 2}
 FORMATS = {"acc": 0, "p00": 1, "q": 2, "hdr": 3, "xr": 4, "bp": 5, "zero": 6}
 MAC_MODES = {"mset": 0, "madd": 1, "msub": 2}
 QSEL = {"q0": 1, "q1": 2, "q2": 3}
@@ -149,9 +148,12 @@ def assemble(src):
             d, a = reg(no, args[0]), reg(no, args[1])
         elif mn == "unpk":
             d, a, imm = reg(no, args[0]), reg(no, args[1]), FIELDS[args[2]]
-        elif mn in ("mova", "movq"):
+        elif mn in ("mova", "movq"):  # mova d [, >>14]   movq d, >>20
             d = reg(no, args[0])
-            imm = (4 if mn == "movq" else 0) | (SHIFTS[args[1]] if len(args) > 1 else 0)
+            sh = args[1] if len(args) > 1 else ""
+            if (mn == "movq") != (sh == ">>20") or (mn == "mova" and sh not in ("", ">>14")):
+                raise AsmError(f"line {no}: {mn} {sh}: use mova d [, >>14] or movq d, >>20")
+            imm = 6 if mn == "movq" else (1 if sh else 0)
             mn = "mova"
         elif mn in MAC_MODES:
             asel = QSEL.get(args[0], 0)

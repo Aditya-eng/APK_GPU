@@ -179,7 +179,7 @@ Setup, the vertex transform and indexed primitive assembly run as microcode
   from 32 to 36 bits.
 * Instruction word `[35:31] op [30:25] d [24:19] a [18:13] b [12:0] imm`; ops:
   `add sub addi min max sra4 sll4 unpk tlb pack` (ALU), `mova`/`movq` (move the
-  accumulator / quotient, arithmetic shift 0, 14 or 20), `mset madd msub` (MAC),
+  accumulator, optionally `>>> 14`, or the quotient `>>> 20`), `mset madd msub` (MAC),
   `ldx stx` (register-file indexed load / store, for the vertex cache), `out`
   (write a record word in one of seven formats), `div`, `brz brneg brpos brbc
   brov jmp`, `accept`, `reject`.
@@ -259,7 +259,7 @@ Header: `[31:24]` opcode, `[23:0]` arguments.
 | 0x02 | `TRI` | 6 words: `v0.xy v0.zc v1.xy v1.zc v2.xy v2.zc` | set up one triangle into the back frame |
 | 0x03 | `END_FRAME` | — | back frame complete; CP stalls until it is swapped to front at vblank |
 | 0x04 | `FENCE` | hdr `[23:0]` value | `FENCE = value` once all earlier work has been consumed |
-| 0x05 | `DRAW` | 2 words: `{nverts[31:16], vb[15:0]}`, `{ntris[31:16], ib[15:0]}` | transform `min(nverts, 64)` vertices from word address `vb` (2 words each: `{y, x}`, `{z, rgb565}`), then set up `ntris` indexed triangles from `ib` (one word each: `{i2[23:16], i1[15:8], i0[7:0]}`, 6 bits used) |
+| 0x05 | `DRAW` | 2 words: `{nverts[22:16], vb[15:0]}`, `{ntris[23:16], ib[15:0]}` | transform `min(nverts, 64)` vertices from word address `vb` (2 words each: `{y, x}`, `{z, rgb565}`), then set up `ntris` indexed triangles from `ib` (one word each: `{i2[23:16], i1[15:8], i0[7:0]}`, 6 bits used) |
 
 Vertex words: `xy = {y[15:0], x[15:0]}`, `zc = {z[15:0], rgb565[15:0]}`.
 More than `MAX_TRIS` accepted triangles in one frame are dropped and set the
@@ -305,7 +305,7 @@ the two frame buffers.
 | 0x18 | `CTRL` | W | `[0]` CP enable |
 | 0x1C | `FENCE` | R | last fence value |
 | 0x20 | `VBLANK_COUNT` | R | vertical blanks seen (16 bit) |
-| 0x24 | `SWAP_COUNT` | R | frames presented |
+| 0x24 | `SWAP_COUNT` | R | frames presented (16 bit) |
 | 0x28 | `UNDERRUN_COUNT` | R | strips that missed their deadline (16 bit) |
 | 0x2C | `FRONT_TRIS` | R | triangles in the displayed frame |
 

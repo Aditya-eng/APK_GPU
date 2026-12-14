@@ -79,7 +79,7 @@ static inline void tsr_set_regs(uint32_t first, const uint32_t* v, uint32_t n) {
 }
 
 /* Transform nverts (<= 64) vertices of vb (2 words each), then draw ntris
- * indexed triangles of ib (one TSR_IDX word each). */
+ * (<= 255) indexed triangles of ib (one TSR_IDX word each). */
 static inline void tsr_draw(const uint32_t* vb, uint32_t nverts, const uint32_t* ib, uint32_t ntris) {
     tsr_emit(TSR_HDR(TSR_OP_DRAW, 0));
     tsr_emit((nverts << 16) | tsr_buf(vb, 2u * nverts));

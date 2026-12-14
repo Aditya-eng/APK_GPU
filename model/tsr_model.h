@@ -338,8 +338,8 @@ struct CommandProcessor {
                 accept(v);
             } else if (op == OP_DRAW) {
                 const uint32_t a = next(), b = next();
-                const uint32_t nv = std::min<uint32_t>(a >> 16, VCACHE_VERTS), vb = a & 0xFFFF;
-                const uint32_t nt = b >> 16, ib = b & 0xFFFF;
+                const uint32_t nv = std::min<uint32_t>((a >> 16) & 127, VCACHE_VERTS), vb = a & 0xFFFF;
+                const uint32_t nt = (b >> 16) & 255, ib = b & 0xFFFF;
                 for (uint32_t v = 0; v < nv; v++)
                     transform(geo, rd((vb + 2 * v) & 0xFFFF), rd((vb + 2 * v + 1) & 0xFFFF), int(v));
                 for (uint32_t t = 0; t < nt; t++) {

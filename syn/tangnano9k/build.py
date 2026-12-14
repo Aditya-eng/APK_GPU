@@ -1,7 +1,7 @@
 """Tang Nano 9K bitstream, open-source flow:
 firmware (RV32IM GCC) -> Yosys synth_gowin -> nextpnr-himbaechel -> gowin_pack.
 
-    python syn/tangnano9k/build.py [--seed N] [--cpu serial|mc] [--out NAME]
+    python syn/tangnano9k/build.py [--seed N] [--cpu serial|mc] [--out NAME] [--synth-only]
 
 --cpu mc builds the multi-cycle tsr_rv32 host CPU instead of the bit-serial
 tsr_rv32s (the v2 default). Output: build/<NAME, default tangnano9k>/tessera.fs plus yosys.log / nextpnr.log / report.json.
@@ -93,6 +93,14 @@ def main(argv):
         f.write("synth_gowin -family gw1n -top tangnano9k_top -json tessera.json\n")
         f.write("tee -o synth_stat.txt stat\n")
     tools.run([tools.YOSYS, "-q", "-l", "yosys.log", "-s", "synth.ys"], cwd=d, timeout=3600)
+    st = open(os.path.join(d, "synth_stat.txt")).read()
+
+    def cells(k):
+        return sum(int(x) for x in re.findall(r"\s(\d+)\s+" + k + r"\s*\n", st))
+    lut, alu = sum(cells(f"LUT{i}") for i in range(1, 5)), cells("ALU")
+    print(f"yosys: LUT {lut}  ALU {alu}  (v1 placed at LUT 5175 / ALU 1367)")
+    if "--synth-only" in argv:
+        return 0
 
     print("== nextpnr-himbaechel")
     r = tools.run([tools.NEXTPNR, "--json", "tessera.json", "--write", "tessera_pnr.json",

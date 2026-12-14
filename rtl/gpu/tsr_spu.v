@@ -102,15 +102,12 @@ module tsr_spu #(
     // top-left rule: bias = !(By < 0 || (By == 0 && Bx > 0)), Bx = A, By = B
     wire        b_zero = (B == 36'd0), a_pos = !A[35] && (A != 36'd0);
     wire        bias = !(B[35] || (b_zero && a_pos));
-    // MOVA: acc (imm[2] = 0) or the quotient, arithmetic shift right by 0 / 14 / 20
-    wire [39:0] mv_src = imm[2] ? {{2{q[37]}}, q} : acc;
+    // MOVA: acc or acc >>> 14; MOVQ (imm[2]): quotient >>> 20
     reg  [35:0] mv;
     always @(*) begin
-        case (imm[1:0])
-            2'd1: mv = {{10{mv_src[39]}}, mv_src[39:14]};
-            2'd2: mv = {{16{mv_src[39]}}, mv_src[39:20]};
-            default: mv = mv_src[35:0];
-        endcase
+        if (imm[2]) mv = {{18{q[37]}}, q[37:20]};
+        else if (imm[0]) mv = {{10{acc[39]}}, acc[39:14]};
+        else mv = acc[35:0];
     end
     always @(*) begin
         case (u_op)

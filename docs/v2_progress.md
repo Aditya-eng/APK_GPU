@@ -16,6 +16,8 @@ only when the owner says so.
 | Cube firmware: no multiplies, 25 words/frame | `sw/fw/demo/cube_scene.c` | `soc_s` PASS |
 | Bit-serial RV32I core | `rtl/cpu/tsr_rv32s.v` | `cpu_s` PASS (CPI 37.3); `soc_s` PASS |
 | v2 CPU cost per cube frame, serial core: **~25,200 clocks** | | `soc_s` |
+| v2 CPU cost per cube frame, multi-cycle core: **2,987 clocks** (18x less than v1) | | `soc` PASS |
+| Area trims (exact): SPU move mux, CP DRAW (nverts 7 bit, ntris 8 bit, word 2 read after the vertex pass), 16-bit SWAP_COUNT, raster row start precomputed (2-way E/P muxes) | | `model setup raster` PASS |
 
 ## Area (Yosys per-module LUT+ALU, `python syn/tangnano9k/breakdown.py`)
 
@@ -26,13 +28,14 @@ only when the owner says so.
 | Command processor | 395 | 609 |
 | Raster | 2,853 | 2,915 (unchanged RTL) |
 
-Problem found: v2 + serial CPU **fails placement** on the 9K (LUT4 7,163 +
-ALU 1,554 > 8,640 sites; v1 was 6,855 + 1,552). The SPU and CP growth eats the
-CPU saving.
+Problem found: v2 + serial CPU **failed placement** on the 9K (LUT4 7,163 +
+ALU 1,554 > 8,640 sites; v1 was 6,855 + 1,552). After the trims the flattened
+Yosys count is **LUT 5,151 / ALU 1,313** (v2 before: 5,481 / 1,347; v1 5,175 /
+1,367). `build.py --synth-only` prints these in ~4 min.
 
 ## Next
 
-1. Slim the SPU (target ≤ v1's 1,400 standalone: `python scripts/area.py tsr_spu
+1. (done, see above; more margin welcome) Slim the SPU (target ≤ v1's 1,400 standalone: `python scripts/area.py tsr_spu
    rtl/common/tsr_ram_sdp.v rtl/gpu/tsr_divider.v rtl/gpu/tsr_spu.v`, needs
    `build/area/spu_setup.hex` from spuasm) and the CP (ntris 8 bits, narrower
    counters).
@@ -41,5 +44,5 @@ CPU saving.
 3. Rerun the full regression (`python sim/run.py`, ~30 min; add `cpu_s soc_s`).
 4. Final v1-vs-v2 table in README / roadmap; commit; ask before pushing.
 
-Open check: `soc` (multi-cycle CPU + v2 GPU) printed nothing when run in
-parallel with `soc_s`; being rerun alone.
+In flight at last checkpoint: place-and-route `build.py --out tn9k_v2`;
+`gpu_sameclk` (checks the CP change end to end, prints SPU cost per job).
