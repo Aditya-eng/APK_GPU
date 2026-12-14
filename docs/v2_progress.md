@@ -44,5 +44,9 @@ Yosys count is **LUT 5,151 / ALU 1,313** (v2 before: 5,481 / 1,347; v1 5,175 /
 3. Rerun the full regression (`python sim/run.py`, ~30 min; add `cpu_s soc_s`).
 4. Final v1-vs-v2 table in README / roadmap; commit; ask before pushing.
 
+**v2 + multi-cycle CPU bitstream builds** (`build/tn9k_v2mc/tessera.fs`):
+LUT4 6,551 / 8,640 (76 %), ALU 1,568, DFF 2,827, BSRAM 24/26, Fmax 45.3 MHz
+(v1: 77 %, 55 MHz; target 25.2 MHz).
+
 In flight at last checkpoint: place-and-route `build.py --out tn9k_v2`;
 `gpu_sameclk` (checks the CP change end to end, prints SPU cost per job).
