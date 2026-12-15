@@ -62,9 +62,12 @@ triangle avg 316 / worst 884, 2D TRI setup avg 615 / worst 844.
 The 9K build now defaults to the multi-cycle CPU (`--cpu serial` for the other).
 README and roadmap carry the v1-vs-v2 table.
 
-**Stopped here (2026-12-15, at the owner's request).** The full regression
-(`python sim/run.py`) was started after the last RTL change and stopped before
-any test finished, so resume with it. Since the last full run these passed
-individually: model, setup, raster, gpu_sameclk, soc (before the trims),
-soc_s, cpu_s. Not rerun after the trims: tmds, video, gpu, cpu, cpu_i, soc, soc_s.
-Then: commit, ask the owner before pushing `tessera-v2`.
+**Full regression PASS (2026-12-15) on the final v2 RTL**, all 12 tests:
+model, tmds, video, raster, setup, gpu, gpu_sameclk, cpu (CPI 7.99), cpu_i
+(CPI 5.75), cpu_s (CPI 37.3), soc (2,987 CPU clocks/frame), soc_s (~25,200),
+all with 0 pixel errors and 0 underruns. Log: `build/regress_v2.log`.
+
+Remaining: ask the owner before pushing `tessera-v2`; try the bitstream on a
+board. Possible next optimisations: raise Fmax back toward v1's 55 MHz (the
+multi-cycle CPU path dropped it to 45 MHz), or run the core on its own faster
+clock so dense 64-triangle scenes stop underrunning.
