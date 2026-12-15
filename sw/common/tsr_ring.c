@@ -25,3 +25,8 @@ void tsr_emit(uint32_t w) {
     wp = next;
     GPU_RING_WPTR = wp;
 }
+
+uint32_t tsr_buf(const uint32_t *p, uint32_t nwords) {
+    (void)nwords;
+    return (uint32_t)(uintptr_t)p >> 2;
+}

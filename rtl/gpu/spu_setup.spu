@@ -1,10 +1,15 @@
-; Tessera SPU microcode: triangle setup, bit-exact with model/tsr_model.h setup()
-; (docs/architecture.md section 4). Assemble with scripts/spuasm.py.
+; Tessera SPU v2 microcode: triangle setup, vertex transform and indexed
+; primitive assembly, bit-exact with model/tsr_model.h (setup(), transform(),
+; docs/architecture.md section 4). Assemble with scripts/spuasm.py.
 ;
-; On entry the command processor has written:
-;   r0 xy0  r1 zc0  r2 xy1  r3 zc1  r4 xy2  r5 zc2   (vertex words of the TRI packet)
-;   r6 flags  r7 scissor x  r8 scissor y           (scissor highs clamped to the render target)
-; r31 reads as zero. Record words go to the triangle store with OUT.
+; Entry points (the jump table at 64, selected by the command processor):
+;   0 setup  TRI: r0 xy0  r1 zc0  r2 xy1  r3 zc1  r4 xy2  r5 zc2 (vertex words)
+;   1 xform  vertex pass of DRAW: r0 {y,x} r1 {z,rgb565} model space, r2 = 2 * vertex index
+;   2 prim   triangle pass of DRAW: r0 {i2, i1, i0} (8 bits each, 6 used)
+; Render state: r6 flags  r7 scissor x  r8 scissor y (highs clamped to the target),
+; geometry registers G0..G15 = r32..r47 (SET_REG 16..31).
+; r63 reads as zero. Record words go to the triangle store with OUT; transformed
+; vertices to the vertex cache (RF 384..511, two words each) with STX.
 
 .reg xy0 0
 .reg zc0 1
@@ -47,6 +52,45 @@
 .reg nx 21
 .reg ny 22
 
+; ---------------------------------------------------------------- geometry state
+.reg m00 32               ; 3x3 rotation/scale, Q14 (18-bit signed)
+.reg m01 33
+.reg m02 34
+.reg m10 35
+.reg m11 36
+.reg m12 37
+.reg m20 38
+.reg m21 39
+.reg m22 40
+.reg tx 41                ; translation, model units
+.reg ty 42
+.reg tz 43
+.reg focal 44             ; focal length in 1/16 pixel
+.reg zk 45                ; depth numerator: depth = 65535 - zk / Z
+.reg vpc 46               ; viewport centre {cy, cx}, 1/16 pixel
+.reg near 47              ; vertices with Z < near are culled
+.reg c65535 48
+.reg sentinel 49          ; vertex-cache xy of a culled vertex (x = y = -32768)
+.const c65535 65535
+.const sentinel 0x80008000
+; transform scratch
+.reg vx 50
+.reg vy 51
+.reg vz 52
+.reg ex 53
+.reg ey 54
+.reg ez 55
+.reg px 56
+.reg py 57
+.reg tt 58
+.reg tu 59
+.reg ia 60
+.reg ib 61
+.reg ic 62
+.reg w0 0
+.reg w1 1
+.reg vslot 2
+
 ; Gouraud plane for one attribute: P00, gx, gy -> record words base, base+1, base+2
 .macro plane base
     sub   dp1, p1, p0
@@ -78,6 +122,10 @@
     out   {\base+1}, zero
     out   {\base+2}, zero
 .endm
+
+    jmp   entry               ; 64: TRI
+    jmp   xform               ; 65: DRAW vertex
+    jmp   prim                ; 66: DRAW triangle
 
 entry:
     unpk  x0, xy0, xlo
@@ -224,6 +272,78 @@ swap:
     add   dy2, t0, zero
     sub   area, zero, area
     jmp   bbox
+
+; ---------------------------------------------------------------- DRAW: vertex pass
+; E = M * v + t (Q14 products), then perspective with the divider:
+;   x = cx + (E.x * focal) / E.z,  y = cy - (E.y * focal) / E.z,  depth = 65535 - zk / E.z
+; A vertex behind the near plane or more than 1024 pixels off centre is stored as
+; the sentinel; triangles that use it are rejected (guard band, no clipping).
+xform:
+    unpk  vx, w0, xlo
+    unpk  vy, w0, yhi
+    unpk  vz, w1, yhi
+    mset  vx, m00
+    madd  vy, m01
+    madd  vz, m02
+    mova  ex, >>14
+    add   ex, ex, tx
+    mset  vx, m10
+    madd  vy, m11
+    madd  vz, m12
+    mova  ey, >>14
+    add   ey, ey, ty
+    mset  vx, m20
+    madd  vy, m21
+    madd  vz, m22
+    mova  ez, >>14
+    add   ez, ez, tz
+    sub   tt, ez, near
+    brneg tt, vcull
+    mset  ex, focal
+    mova  tt
+    div   tt, ez              ; q = (E.x * focal << 20) / E.z
+    brov  vcull               ; |offset| >= 1024 px
+    movq  tt, >>20
+    unpk  tu, vpc, xlo
+    add   px, tu, tt
+    mset  ey, focal
+    mova  tt
+    div   tt, ez
+    brov  vcull
+    movq  tt, >>20
+    unpk  tu, vpc, yhi
+    sub   py, tu, tt
+    div   zk, ez
+    movq  tt, >>20
+    sub   tt, c65535, tt
+    max   tt, tt, zero
+    pack  tu, px, py
+    stx   vslot, tu, VCACHE
+    pack  tu, w1, tt
+    stx   vslot, tu, VCACHE+1
+    reject                    ; done (no record)
+vcull:
+    stx   vslot, sentinel, VCACHE
+    reject
+
+; ---------------------------------------------------------------- DRAW: triangle pass
+prim:
+    unpk  ia, r0, i0x2
+    unpk  ib, r0, i1x2
+    unpk  ic, r0, i2x2
+    ldx   xy0, ia, VCACHE
+    ldx   zc0, ia, VCACHE+1
+    ldx   xy1, ib, VCACHE
+    ldx   zc1, ib, VCACHE+1
+    ldx   xy2, ic, VCACHE
+    ldx   zc2, ic, VCACHE+1
+    sub   tt, xy0, sentinel
+    brz   tt, reject
+    sub   tt, xy1, sentinel
+    brz   tt, reject
+    sub   tt, xy2, sentinel
+    brz   tt, reject
+    jmp   entry
 
 reject:
     reject

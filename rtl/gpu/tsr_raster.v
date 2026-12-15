@@ -353,8 +353,12 @@ module tsr_raster #(
                     if (mop != 4'd15) mop <= mop + 4'd1;
                     // ops issued at mop 0..10 retire two cycles later; done after mop 13
                     if (mop == 4'd13) begin
+                        // E/P start the first row; Er/Pr move on to the next row's start,
+                        // so a row change only copies (E/P inputs stay 2-way)
                         E0 <= Er0; E1 <= Er1; E2 <= Er2;
                         P0 <= Pr0; P1 <= Pr1; P2 <= Pr2; P3 <= Pr3;
+                        Er0 <= Ern0; Er1 <= Ern1; Er2 <= Ern2;
+                        Pr0 <= Prn0; Pr1 <= Prn1; Pr2 <= Prn2; Pr3 <= Prn3;
                         x <= xmin;
                         row_addr <= (y - y0) * RT_W + xmin;
                         pix_addr <= (y - y0) * RT_W + xmin;
@@ -370,9 +374,9 @@ module tsr_raster #(
                             y <= y + 12'd1;
                             x <= xmin;
                             Er0 <= Ern0; Er1 <= Ern1; Er2 <= Ern2;
-                            E0 <= Ern0;  E1 <= Ern1;  E2 <= Ern2;
+                            E0 <= Er0;   E1 <= Er1;   E2 <= Er2;
                             Pr0 <= Prn0; Pr1 <= Prn1; Pr2 <= Prn2; Pr3 <= Prn3;
-                            P0 <= Prn0;  P1 <= Prn1;  P2 <= Prn2;  P3 <= Prn3;
+                            P0 <= Pr0;   P1 <= Pr1;   P2 <= Pr2;   P3 <= Pr3;
                             row_addr <= row_addr + RT_W;
                             pix_addr <= row_addr + RT_W;
                             seen_in <= 1'b0;

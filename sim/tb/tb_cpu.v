@@ -16,9 +16,15 @@ module tb_cpu;
 `ifndef HAS_M
 `define HAS_M 1
 `endif
+`ifdef SERIAL
+    tsr_rv32s u_cpu (.clk(clk), .rst(rst), .mem_valid(mem_valid), .mem_addr(mem_addr),
+                    .mem_wdata(mem_wdata), .mem_wstrb(mem_wstrb), .mem_ready(mem_ready),
+                    .mem_rdata(mem_rdata), .trap(trap));
+`else
     tsr_rv32 #(.HAS_M(`HAS_M)) u_cpu (.clk(clk), .rst(rst), .mem_valid(mem_valid), .mem_addr(mem_addr),
                     .mem_wdata(mem_wdata), .mem_wstrb(mem_wstrb), .mem_ready(mem_ready),
                     .mem_rdata(mem_rdata), .trap(trap));
+`endif
 
     reg [31:0] ram [0:2047];
     initial $readmemh("fw.hex", ram);
@@ -59,7 +65,7 @@ module tb_cpu;
     initial begin
         repeat (3) @(posedge clk);
         rst = 0;
-        #(50_000_000);
+        #(400_000_000);
         $display("FAIL: timeout");
         $finish;
     end

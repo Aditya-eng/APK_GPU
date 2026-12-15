@@ -29,7 +29,7 @@ enum : uint32_t {
     F_DITHER = 1u << 6,
 };
 enum { Z_ALWAYS = 0, Z_LESS = 1, Z_LEQUAL = 2, Z_GREATER = 3 };
-enum : uint32_t { OP_NOP = 0, OP_SET_REG = 1, OP_TRI = 2, OP_END_FRAME = 3, OP_FENCE = 4 };
+enum : uint32_t { OP_NOP = 0, OP_SET_REG = 1, OP_TRI = 2, OP_END_FRAME = 3, OP_FENCE = 4, OP_DRAW = 5 };
 enum { R_FLAGS = 0, R_CLEAR = 1, R_SCISSOR_X = 2, R_SCISSOR_Y = 3, R_COUNT = 4 };
 static const uint32_t REG_MASK[R_COUNT] = {0xFF, 0xFFFF, 0x0FFF0FFF, 0x0FFF0FFF};
 
@@ -229,10 +229,75 @@ inline std::vector<uint16_t> render_frame(const Config& cfg, const Frame& f) {
     return img;
 }
 
+
+// ---------------------------------------------------------------- geometry (SPU v2)
+// Mirrors the xform / prim microcode of rtl/gpu/spu_setup.spu operation by
+// operation (36-bit registers, 40-bit accumulator, 38-bit quotient).
+constexpr int G_FIRST = 16, G_COUNT = 16, VCACHE_VERTS = 64;
+enum { G_M00 = 0, G_TX = 9, G_FOCAL = 12, G_ZK = 13, G_VPC = 14, G_NEAR = 15 };
+constexpr uint64_t SENTINEL = 0x80008000ull;
+constexpr uint64_t MASK38 = (uint64_t(1) << 38) - 1, MASK40 = (uint64_t(1) << 40) - 1;
+
+struct Geometry {
+    uint64_t g[G_COUNT] = {};              // SET_REG 16..31, sign-extended to 36 bits
+    uint64_t vc[2 * VCACHE_VERTS] = {};    // vertex cache: {xy, zc} per vertex
+};
+
+inline uint64_t m36(int64_t v) { return uint64_t(v) & MASK36; }
+inline int64_t s36(uint64_t v) { return sext(v, 36); }
+
+struct Quot { uint64_t q; bool ovf; };
+inline Quot spu_div(uint64_t a, uint64_t b) {  // DIV: q = (a << 20) / b, sign-magnitude
+    const uint64_t M34 = (uint64_t(1) << 34) - 1;
+    const bool neg = (a >> 35) & 1;
+    const uint64_t mag = neg ? (0 - (a & M34)) & M34 : (a & M34);
+    const uint64_t den = b & M34;
+    const uint64_t quo = den ? (mag << 20) / den : (uint64_t(1) << 54) - 1;
+    return {(neg ? 0 - quo : quo) & MASK38, (quo >> 34) != 0};
+}
+inline uint64_t movq20(uint64_t q) { return m36(sext(q, 38) >> 20); }
+
+inline void transform(Geometry& G, uint32_t w0, uint32_t w1, int v) {
+    const int64_t vx = int16_t(w0 & 0xFFFF), vy = int16_t(w0 >> 16), vz = int16_t(w1 >> 16);
+    uint64_t e[3];
+    for (int r = 0; r < 3; r++) {
+        const int64_t acc = vx * sext(G.g[3 * r], 18) + vy * sext(G.g[3 * r + 1], 18) +
+                            vz * sext(G.g[3 * r + 2], 18);
+        e[r] = m36(s36(m36(sext(uint64_t(acc) & MASK40, 40) >> 14)) + s36(G.g[G_TX + r]));
+    }
+    uint64_t& xy = G.vc[2 * v];
+    uint64_t& zc = G.vc[2 * v + 1];
+    if (s36(m36(s36(e[2]) - s36(G.g[G_NEAR]))) < 0) { xy = SENTINEL; return; }
+    const int64_t focal = sext(G.g[G_FOCAL], 18), vpc = int64_t(G.g[G_VPC]);
+    Quot d = spu_div(m36(sext(e[0], 18) * focal), e[2]);
+    if (d.ovf) { xy = SENTINEL; return; }
+    const uint64_t px = m36(int16_t(vpc & 0xFFFF) + s36(movq20(d.q)));
+    d = spu_div(m36(sext(e[1], 18) * focal), e[2]);
+    if (d.ovf) { xy = SENTINEL; return; }
+    const uint64_t py = m36(int16_t((vpc >> 16) & 0xFFFF) - s36(movq20(d.q)));
+    d = spu_div(G.g[G_ZK], e[2]);
+    uint64_t depth = m36(65535 - s36(movq20(d.q)));
+    if (s36(depth) < 0) depth = 0;
+    xy = ((py & 0xFFFF) << 16) | (px & 0xFFFF);
+    zc = ((depth & 0xFFFF) << 16) | (w1 & 0xFFFF);
+}
+
+// Indexed triangle {i2, i1, i0}: false if it uses a culled vertex.
+inline bool assemble(const Geometry& G, uint32_t w, Vertex out[3]) {
+    for (int k = 0; k < 3; k++) {
+        const int i = (w >> (8 * k)) & 63;
+        if (G.vc[2 * i] == SENTINEL) return false;
+        out[k] = unpack_vertex(uint32_t(G.vc[2 * i]), uint32_t(G.vc[2 * i + 1]));
+    }
+    return true;
+}
+
 // ---------------------------------------------------------------- command processor
 struct CommandProcessor {
     Config cfg;
     uint32_t regs[R_COUNT];
+    Geometry geo;
+    const std::vector<uint32_t>* mem = nullptr;  // word memory for DRAW (vertex / index buffers)
     std::vector<Frame> frames;
     Frame cur;
     bool overflow = false;
@@ -242,6 +307,14 @@ struct CommandProcessor {
         regs[R_CLEAR] = 0;
         regs[R_SCISSOR_X] = uint32_t(cfg.rt_w - 1) << 16;
         regs[R_SCISSOR_Y] = uint32_t(cfg.rt_h - 1) << 16;
+    }
+    uint32_t rd(uint32_t a) const { return mem && a < mem->size() ? (*mem)[a] : 0; }
+    void accept(const Vertex v[3]) {
+        Record rec;
+        if (setup(cfg, v, regs[R_FLAGS], regs[R_SCISSOR_X], regs[R_SCISSOR_Y], rec)) {
+            if (int(cur.tris.size()) < cfg.max_tris) cur.tris.push_back(rec);
+            else overflow = true;
+        }
     }
     void run(const std::vector<uint32_t>& w) {
         size_t i = 0;
@@ -253,6 +326,8 @@ struct CommandProcessor {
                 for (int k = 0; k < n; k++) {
                     const uint32_t v = next();
                     if (r + k < R_COUNT) regs[r + k] = v & REG_MASK[r + k];
+                    else if (r + k >= G_FIRST && r + k < G_FIRST + G_COUNT)
+                        geo.g[r + k - G_FIRST] = m36(int32_t(v));
                 }
             } else if (op == OP_TRI) {
                 Vertex v[3];
@@ -260,10 +335,16 @@ struct CommandProcessor {
                     const uint32_t xy = next(), zc = next();
                     v[k] = unpack_vertex(xy, zc);
                 }
-                Record rec;
-                if (setup(cfg, v, regs[R_FLAGS], regs[R_SCISSOR_X], regs[R_SCISSOR_Y], rec)) {
-                    if (int(cur.tris.size()) < cfg.max_tris) cur.tris.push_back(rec);
-                    else overflow = true;
+                accept(v);
+            } else if (op == OP_DRAW) {
+                const uint32_t a = next(), b = next();
+                const uint32_t nv = std::min<uint32_t>((a >> 16) & 127, VCACHE_VERTS), vb = a & 0xFFFF;
+                const uint32_t nt = (b >> 16) & 255, ib = b & 0xFFFF;
+                for (uint32_t v = 0; v < nv; v++)
+                    transform(geo, rd((vb + 2 * v) & 0xFFFF), rd((vb + 2 * v + 1) & 0xFFFF), int(v));
+                for (uint32_t t = 0; t < nt; t++) {
+                    Vertex v[3];
+                    if (assemble(geo, rd((ib + t) & 0xFFFF), v)) accept(v);
                 }
             } else if (op == OP_END_FRAME) {
                 cur.clear = regs[R_CLEAR];
@@ -277,6 +358,32 @@ struct CommandProcessor {
 };
 
 // ---------------------------------------------------------------- files
+// Scene files: command words from address 0, then optional "@addr" data sections
+// (the $readmemh convention). Returns the command words; the whole image goes to *image.
+inline std::vector<uint32_t> read_scene(const std::string& path, std::vector<uint32_t>* image) {
+    std::vector<uint32_t> cmds;
+    FILE* f = std::fopen(path.c_str(), "r");
+    if (!f) { std::perror(path.c_str()); return cmds; }
+    char line[256];
+    uint32_t addr = 0;
+    bool in_cmds = true;
+    while (std::fgets(line, sizeof line, f)) {
+        char* s = line;
+        while (*s == ' ' || *s == '\t') s++;
+        if (*s == '/' || *s == '#' || *s == '\n' || *s == '\r' || *s == 0) continue;
+        if (*s == '@') { addr = uint32_t(std::strtoul(s + 1, nullptr, 16)); in_cmds = false; continue; }
+        const uint32_t v = uint32_t(std::strtoul(s, nullptr, 16));
+        if (in_cmds) cmds.push_back(v);
+        if (image) {
+            if (image->size() <= addr) image->resize(addr + 1, 0);
+            (*image)[addr] = v;
+        }
+        addr++;
+    }
+    std::fclose(f);
+    return cmds;
+}
+
 inline std::vector<uint32_t> read_hex_words(const std::string& path) {
     std::vector<uint32_t> w;
     FILE* f = std::fopen(path.c_str(), "r");

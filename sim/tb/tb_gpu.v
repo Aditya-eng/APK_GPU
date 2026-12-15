@@ -60,6 +60,20 @@ module tb_gpu;
         end
     end
 
+    // SPU cost per job type (0 TRI setup, 1 vertex transform, 2 indexed triangle)
+    integer spu_n [0:2], spu_clk [0:2], spu_worst [0:2], cur_t, k2;
+    reg [1:0] cur_e;
+    initial for (k2 = 0; k2 < 3; k2 = k2 + 1) begin spu_n[k2] = 0; spu_clk[k2] = 0; spu_worst[k2] = 0; end
+    always @(posedge clk_core) begin
+        if (u_gpu.su_start) begin cur_e = u_gpu.su_entry; cur_t = 0; end
+        else if (u_gpu.u_spu.busy) cur_t = cur_t + 1;
+        if (u_gpu.su_done) begin
+            spu_n[cur_e] = spu_n[cur_e] + 1;
+            spu_clk[cur_e] = spu_clk[cur_e] + cur_t + 1;
+            if (cur_t + 1 > spu_worst[cur_e]) spu_worst[cur_e] = cur_t + 1;
+        end
+    end
+
     // which front frame is on screen: latch the swap count at the first active pixel
     integer disp_swap = 0, shown_swap = 0;
     always @(posedge clk_pix)
@@ -97,6 +111,11 @@ module tb_gpu;
                 u_cap.dump("frame_last.txt");
                 $display("gpu: %0d displays, %0d model frames, pixel errors %0d, order errors %0d, underruns %0d, fence %h",
                          u_cap.frames, `NEXP, errors, order_errors, u_gpu.underrun_count, u_gpu.fence);
+                for (k2 = 0; k2 < 3; k2 = k2 + 1)
+                    if (spu_n[k2] > 0)
+                        $display("spu %s: %0d jobs, avg %0d / worst %0d core clocks",
+                                 k2 == 0 ? "TRI setup      " : k2 == 1 ? "vertex xform   " : "indexed tri    ",
+                                 spu_n[k2], spu_clk[k2] / spu_n[k2], spu_worst[k2]);
                 if (errors == 0 && order_errors == 0 && u_gpu.underrun_count == 0 &&
                     u_gpu.fence == `EXP_FENCE && u_cap.timing_errors == 0)
                     $display("PASS");
@@ -119,8 +138,8 @@ module tb_gpu;
         // read back ID and RPTR through MMIO
         @(posedge clk_core); #1 mmio_valid = 1; mmio_addr = 6'h00;
         @(posedge clk_core); #1 mmio_valid = 0;
-        if (mmio_rdata !== 32'h54535231) $display("ERROR: ID register %h", mmio_rdata);
-        #(250_000_000);
+        if (mmio_rdata !== 32'h54535232) $display("ERROR: ID register %h", mmio_rdata);
+        #(400_000_000);
         $display("FAIL: timeout");
         $finish;
     end

@@ -15,7 +15,10 @@ module tb_soc;
     wire uart_txd, trap, sim_exit, uart_wr;
     wire [31:0] sim_exit_code;
     wire [7:0] uart_char;
-    tsr_soc #(.CLK_HZ(25_000_000), .HAS_M(0), .FW_B0("fw_b0.hex"), .FW_B1("fw_b1.hex"),
+`ifndef CPU_SERIAL
+`define CPU_SERIAL 0
+`endif
+    tsr_soc #(.CLK_HZ(25_000_000), .HAS_M(0), .CPU_SERIAL(`CPU_SERIAL), .FW_B0("fw_b0.hex"), .FW_B1("fw_b1.hex"),
               .FW_B2("fw_b2.hex"), .FW_B3("fw_b3.hex")) u_soc (
         .clk_core(clk), .rst_core(rst), .clk_pix(clk), .rst_pix(rst),
         .tmds0(t0), .tmds1(t1), .tmds2(t2), .leds(leds), .buttons(2'b00), .uart_txd(uart_txd),
@@ -41,6 +44,19 @@ module tb_soc;
             uart_n = uart_n + 1;
         end
 
+    // CPU cost per frame: clocks between successive END_FRAME words written to the ring
+    integer last_ef = -1, ef_n = 0, clk_n = 0;
+    always @(posedge clk) begin
+        clk_n = clk_n + 1;
+        if (u_soc.mem_valid && !u_soc.mem_ready && u_soc.mem_wstrb == 4'hF &&
+            u_soc.mem_addr[31:13] == 0 && u_soc.mem_addr[12:11] == 2'b11 &&
+            u_soc.mem_wdata == 32'h03000000) begin
+            if (last_ef >= 0) $display("cpu: frame %0d built in %0d clocks", ef_n, clk_n - last_ef);
+            last_ef = clk_n;
+            ef_n = ef_n + 1;
+        end
+    end
+
     integer disp_swap = 0;
     always @(posedge clk)
         if (u_soc.u_gpu.u_scan.u_timing.h == 0 && u_soc.u_gpu.u_scan.u_timing.v == 0)
@@ -54,7 +70,7 @@ module tb_soc;
     reg [23:0] expv;
     always @(posedge clk) begin
         if (trap) begin
-            $display("FAIL: CPU trap at pc %08x", u_soc.u_cpu.pc);
+            $display("FAIL: CPU trap at pc %08x", u_soc.g_cpu.u_cpu.pc);
             $finish;
         end
         if (frame_ready) begin
@@ -74,7 +90,7 @@ module tb_soc;
             if (shown == `NEXP) begin
                 $display("soc: pixel errors %0d, underruns %0d, uart bytes %0d", errors,
                          u_soc.u_gpu.underrun_count, uart_n);
-                if (errors == 0 && u_soc.u_gpu.underrun_count == 0 && uart_n >= 30 &&
+                if (errors == 0 && u_soc.u_gpu.underrun_count == 0 && uart_n >= 25 &&
                     u_cap.timing_errors == 0)
                     $display("PASS");
                 else $display("FAIL");

@@ -11,16 +11,18 @@ Status legend: ✅ done and verified in simulation · 🔶 in progress · ⬜ pl
 | 4 | Triangle setup engine + strip rasterizer (edge, Z, Gouraud, dither) | ✅ |
 | 5 | Texture unit: 4×4-swizzled textures, palette, bilinear, small cache (mid-range board) | ⬜ |
 | 6 | Mid-range port: DRAM framebuffer resolve mode, multiple rasterizers | ⬜ |
-| 7 | Hardware vertex transform (fixed-point geometry engine) | ⬜ |
+| 7 | Hardware vertex transform (fixed-point geometry engine): `DRAW`, SPU v2 microcode, 64-vertex cache | ✅ (v2) |
 | 8 | Host drivers: Linux DRM/KMS + Mesa Gallium (mid-range) | ⬜ |
 
 ## Tang Nano 9K bring-up status
 
 * Whole system verified in simulation in the exact 9K configuration (RV32I
   firmware, one 25 MHz clock): decoded HDMI frames pixel-exact, no underruns.
-* **Bitstream builds** (`syn/tangnano9k/build.py`): LUT4 6,676 / 8,640 (77 %),
-  DFF 43 %, BSRAM 24/26, 2 of 20 multipliers; post-route Fmax 55.5 MHz against
-  the 25.2 MHz clock. Getting there took replacing the setup state machine with
+* **Bitstream builds** (`syn/tangnano9k/build.py`), v2 with the hardware
+  vertex transform: LUT4 6,551 / 8,640 (76 %), DFF 44 %, BSRAM 24/26, 2 of 20
+  multipliers; post-route Fmax 45.3 MHz against the 25.2 MHz clock (v1:
+  6,676 LUT4, 55.5 MHz). The v2 area trims that made room are listed in
+  `docs/v2_progress.md`. Getting there took replacing the setup state machine with
   the microcoded SPU (−800 LUTs net) and the earlier sharing/RAM work.
 * Packing uses a patched copy of Apicula's `gowin_pack` (MULT18X18 B-input
   fuse index bug in 0.34.dev, see the build script); the installed tools are
